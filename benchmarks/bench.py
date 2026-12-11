@@ -139,7 +139,7 @@ def main() -> None:
     rules, failures = load_rules(ns.rules)
     ds = Dataset([str(data)])
     t = time.perf_counter()
-    compiled, statuses = compile_for_dataset(rules, ds, mapping)
+    compiled, _ = compile_for_dataset(rules, ds, mapping)
     compile_s = time.perf_counter() - t
     runnable = [c.rule for c in compiled]
     print(f"machine: {machine()}")
@@ -155,13 +155,19 @@ def main() -> None:
 
     n = ns.events
     el, m = best(lambda: hunt(ds, runnable, mapping, mode="batch", batch_size=ns.batch_size), ns.repeat)
-    print(f"| batch, all runnable rules | {len(runnable)} | {el:.2f} s | {len(runnable) / el:,.0f} rules/s | {n / el / 1e6:,.1f} M events/s | {m:,} matches |")
+    print(
+        f"| batch, all runnable rules | {len(runnable)} | {el:.2f} s | {len(runnable) / el:,.0f} rules/s | {len(runnable) * n / el / 1e6:,.1f} M rule-event evaluations/s | {m:,} matches |"
+    )
 
     subset = runnable[: ns.subset]
     el_b, m_b = best(lambda: hunt(ds, subset, mapping, mode="batch", batch_size=ns.batch_size), ns.repeat)
-    print(f"| batch, first {len(subset)} rules | {len(subset)} | {el_b:.2f} s | {len(subset) / el_b:,.0f} rules/s | {n / el_b / 1e6:,.1f} M events/s | {m_b:,} matches |")
+    print(
+        f"| batch, first {len(subset)} rules | {len(subset)} | {el_b:.2f} s | {len(subset) / el_b:,.0f} rules/s | {len(subset) * n / el_b / 1e6:,.1f} M rule-event evaluations/s | {m_b:,} matches |"
+    )
     el_p, m_p = best(lambda: hunt(ds, subset, mapping, mode="per-rule"), 1)
-    print(f"| per-rule, first {len(subset)} rules | {len(subset)} | {el_p:.2f} s | {len(subset) / el_p:,.1f} rules/s | {n / el_p / 1e6:,.1f} M events/s | {m_p:,} matches |")
+    print(
+        f"| per-rule, first {len(subset)} rules | {len(subset)} | {el_p:.2f} s | {len(subset) / el_p:,.1f} rules/s | {len(subset) * n / el_p / 1e6:,.1f} M rule-event evaluations/s | {m_p:,} matches |"
+    )
     assert m_b == m_p, "batch and per-rule disagree"
 
 
