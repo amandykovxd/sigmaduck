@@ -211,7 +211,7 @@ def hunt(
     mapping: FieldMapping = IDENTITY,
     on_match: Callable[[Match], None] | None = None,
     mode: str = "batch",
-    batch_size: int = 250,
+    batch_size: int = 10,
     load_failures: Sequence[RuleLoadFailure] = (),
 ) -> HuntResult:
     """Run ``rules`` over ``dataset``. ``on_match`` is called once per (event, rule).
