@@ -1,10 +1,7 @@
 SELECT *
 FROM "events"
 WHERE (
-  coalesce(
-    ("Image" ILIKE '%\\cmd.exe' ESCAPE '\' OR "Image" ILIKE '%\\powershell.exe' ESCAPE '\'),
-    FALSE
-  )
+  coalesce(regexp_matches("Image", '(?is)(?:\\cmd\.exe$|\\powershell\.exe$)'), FALSE)
   AND coalesce(
     ("CommandLine" ILIKE '% -enc %' ESCAPE '\' AND "CommandLine" ILIKE '%100\%\_%' ESCAPE '\'),
     FALSE
@@ -16,10 +13,7 @@ WHERE (
 SELECT *
 FROM "events"
 WHERE (
-  coalesce(
-    ("Image" ILIKE ? ESCAPE '\' OR "Image" ILIKE ? ESCAPE '\'),
-    FALSE
-  )
+  coalesce(regexp_matches("Image", ?), FALSE)
   AND coalesce(
     ("CommandLine" ILIKE ? ESCAPE '\' AND "CommandLine" ILIKE ? ESCAPE '\'),
     FALSE
@@ -27,4 +21,4 @@ WHERE (
   AND coalesce("ParentImage" ILIKE ? ESCAPE '\', FALSE)
   AND NOT ("User" IS NULL)
 );
--- params: ['%\\\\cmd.exe', '%\\\\powershell.exe', '% -enc %', '%100\\%\\_%', 'C:\\\\Program Files\\\\%']
+-- params: ['(?is)(?:\\\\cmd\\.exe$|\\\\powershell\\.exe$)', '% -enc %', '%100\\%\\_%', 'C:\\\\Program Files\\\\%']

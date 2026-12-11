@@ -26,7 +26,7 @@ from .errors import RuleParseError, SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping, SourceMapping
 from .rule import AllOf, AnyOf, DetectionItem, Scalar, SearchNode, SigmaRule
 from .sql import FALSE, SQL, TRUE, Param, ParamValue, column_ref
-from .values import SigmaString, b64, b64_offsets, encode_text
+from .values import SigmaString, Wildcard, b64, b64_offsets, encode_text
 
 # ---------------------------------------------------------------------------------
 # Schema
@@ -91,6 +91,9 @@ def _is_numeric_type(t: str | None) -> bool:
 class _Leaf:
     sql: SQL
     nullable: bool = True  # can evaluate to SQL NULL (e.g. ILIKE on a NULL column)
+    # For plain string matches: (column expression, value, cased). Lets ORed matches on
+    # the same column be merged into one regular expression.
+    like: tuple[str, SigmaString, bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -246,7 +249,17 @@ class CompiledRule:
 
 
 class Compiler:
-    def __init__(self, mapping: FieldMapping = IDENTITY, schema: Schema | None = None, keyword_fields: Sequence[ColumnPath] | None = None) -> None:
+    def __init__(
+        self,
+        mapping: FieldMapping = IDENTITY,
+        schema: Schema | None = None,
+        keyword_fields: Sequence[ColumnPath] | None = None,
+        merge_regex: bool = True,
+    ) -> None:
+        """``merge_regex``: compile two or more ORed string matches on the same column
+        into one RE2 alternation instead of separate (I)LIKE tests (much faster for
+        rules with long value lists; see README)."""
+        self.merge_regex = merge_regex
         self.mapping = mapping
         self.schema = schema
         self._keyword_fields = keyword_fields if keyword_fields is not None else mapping.keyword_fields
@@ -397,10 +410,15 @@ class _Ctx:
 
     def _values_expr(self, item: DetectionItem, match: Callable[[_V], _Expr]) -> _Expr:
         groups = self._apply_modifiers(item)
-        group_exprs = [_or(match(v) for v in alts) for alts in groups]
+        group_exprs = [self._merge(_or(match(v) for v in alts)) for alts in groups]
         if "all" in item.modifiers:
             return _and(group_exprs)
-        return _or(group_exprs)
+        return self._merge(_or(group_exprs))
+
+    def _merge(self, expr: _Expr) -> _Expr:
+        if not self.c.merge_regex:
+            return expr
+        return _merge_string_matches(expr, self.out.regexes)
 
     # -- modifier pipeline -------------------------------------------------------------
 
@@ -522,10 +540,11 @@ class _Ctx:
                 return _Leaf(SQL(f"{col} = ", Param(int(text))))
             if _NUM_RE.match(text):
                 return _Leaf(SQL(f"{col} = ", Param(float(text))))
+        like = (as_text, v.s, v.cased)
         if v.cased and not v.s.has_wildcards:
-            return _Leaf(SQL(f"{as_text} = ", Param(v.s.plain())))
+            return _Leaf(SQL(f"{as_text} = ", Param(v.s.plain())), like=like)
         op = "LIKE" if v.cased else "ILIKE"
-        return _Leaf(SQL(f"{as_text} {op} ", Param(v.s.to_like_pattern()), " ESCAPE '\\'"))
+        return _Leaf(SQL(f"{as_text} {op} ", Param(v.s.to_like_pattern()), " ESCAPE '\\'"), like=like)
 
     @staticmethod
     def _number(v: _V, mod: str) -> ParamValue:
@@ -598,6 +617,75 @@ def _ipv4_cidr_sql(as_text: str, net: ipaddress.IPv4Network) -> list[SQL]:
     subnets = list(net.subnets(new_prefix=octets * 8)) if octets * 8 != plen else [net]
     prefixes = [".".join(str(sub.network_address).split(".")[:octets]) + "." for sub in subnets]
     return [SQL(f"starts_with({as_text}, ", Param(p), ")") for p in prefixes]
+
+
+# ---------------------------------------------------------------------------------
+# Merging ORed string matches into one regular expression
+
+MAX_ALTERNATIVES = 64  # per generated regex; keeps RE2 programs small
+
+
+def _re_escape(text: str) -> str:
+    """Escape for RE2: ASCII punctuation gets a backslash, control characters become
+    \\x{..}; everything else (letters, digits, space, non-ASCII) is literal."""
+    out: list[str] = []
+    for ch in text:
+        o = ord(ch)
+        if o < 32 or o == 127:
+            out.append(f"\\x{{{o:02x}}}")
+        elif o < 128 and not ch.isalnum() and ch not in " _":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def sigma_to_regex(s: SigmaString) -> str:
+    """A Sigma string as an RE2 pattern with LIKE semantics: anchored at both ends
+    unless the string starts/ends with ``*``; ``*`` -> ``.*``, ``?`` -> ``.``.
+    Must be used with the ``s`` flag so wildcards also match newlines."""
+    parts = list(s.parts)
+    head = "^"
+    tail = "$"
+    while parts and parts[0] is Wildcard.MULTI:
+        parts.pop(0)
+        head = ""
+    while parts and parts[-1] is Wildcard.MULTI:
+        parts.pop()
+        tail = ""
+    body = "".join(".*" if p is Wildcard.MULTI else "." if p is Wildcard.SINGLE else _re_escape(p) for p in parts)
+    return head + body + tail
+
+
+def _merge_string_matches(expr: _Expr, patterns: list[str]) -> _Expr:
+    """Replace >= 2 ORed plain string matches on the same column by regexp_matches."""
+    if not isinstance(expr, _Op) or expr.op != "OR":
+        return expr
+    buckets: dict[tuple[str, bool], list[SigmaString]] = {}
+    for c in expr.children:
+        if isinstance(c, _Leaf) and c.like is not None:
+            buckets.setdefault((c.like[0], c.like[2]), []).append(c.like[1])
+    if all(len(v) < 2 for v in buckets.values()):
+        return expr
+    out: list[_Expr] = []
+    done: set[tuple[str, bool]] = set()
+    for c in expr.children:
+        if not (isinstance(c, _Leaf) and c.like is not None) or len(buckets[(c.like[0], c.like[2])]) < 2:
+            out.append(c)
+            continue
+        key = (c.like[0], c.like[2])
+        if key in done:
+            continue
+        done.add(key)
+        col, cased = key
+        values = list(dict.fromkeys(buckets[key]))
+        flags = "(?s)" if cased else "(?is)"
+        for i in range(0, len(values), MAX_ALTERNATIVES):
+            alts = "|".join(sigma_to_regex(v) for v in values[i : i + MAX_ALTERNATIVES])
+            pattern = f"{flags}(?:{alts})"
+            patterns.append(pattern)
+            out.append(_Leaf(SQL(f"regexp_matches({col}, ", Param(pattern), ")")))
+    return _or(out)
 
 
 # Text form check for IPv6 without embedded IPv4: 3..8 groups of up to 4 hex digits.
