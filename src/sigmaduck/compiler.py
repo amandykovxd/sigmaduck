@@ -226,6 +226,7 @@ class CompiledRule:
     columns: set[ColumnPath] = field(default_factory=set)
     missing_columns: set[ColumnPath] = field(default_factory=set)
     sources: list[str] = field(default_factory=list)
+    regexes: list[str] = field(default_factory=list)  # patterns as passed to regexp_matches
 
     @property
     def where(self) -> SQL:
@@ -363,7 +364,7 @@ class _Ctx:
         return _Leaf(SQL(column_ref(path), " IS NOT NULL" if want else " IS NULL"), nullable=False)
 
     def _keyword_item(self, item: DetectionItem) -> _Expr:
-        if set(item.modifiers) - {"all", "contains", "startswith", "endswith", "cased", "windash"}:
+        if set(item.modifiers) - {"all", "contains", "startswith", "endswith", "cased", "windash", "re", "i", "m", "s"}:
             raise UnsupportedFeature("keyword-modifier", "|".join(item.modifiers))
         cols = self.c.keyword_columns()
         exprs: list[_Expr] = []
@@ -377,6 +378,9 @@ class _Ctx:
 
             def match(v: _V, col: str = col, ctype: str = ctype) -> _Expr:
                 # keywords are unbound full-text searches: implicit *...* around the value
+                # (a regex is already unanchored)
+                if "re" in item.modifiers:
+                    return self._match(col, ctype, v, item)
                 if isinstance(v, _Str):
                     v = _Str(v.s.contains(), v.cased)
                 elif isinstance(v, str):
@@ -532,12 +536,12 @@ class _Ctx:
             return int(t) if _INT_RE.match(t) else float(t)
         raise RuleParseError(f"|{mod} needs a number, got {v!r}")
 
-    @staticmethod
-    def _regex(as_text: str, v: _V, mods: tuple[str, ...]) -> _Expr:
+    def _regex(self, as_text: str, v: _V, mods: tuple[str, ...]) -> _Expr:
         if not isinstance(v, str):
             raise RuleParseError(f"|re needs a string, got {v!r}")
         flags = "".join(f for f in ("i", "m", "s") if f in mods)
         pattern = f"(?{flags}){v}" if flags else v
+        self.out.regexes.append(pattern)
         return _Leaf(SQL(f"regexp_matches({as_text}, ", Param(pattern), ")"))
 
     @staticmethod
