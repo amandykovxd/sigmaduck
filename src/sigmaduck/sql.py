@@ -113,6 +113,10 @@ def literal(value: ParamValue) -> str:
         return repr(value)
     if isinstance(value, str):
         # Standard SQL string literal: backslash is not special in DuckDB '...' strings,
-        # the only character that needs escaping is the single quote itself.
+        # the only character that needs escaping is the single quote itself. NUL cannot
+        # appear inside SQL text on every DuckDB build (the parser may stop at it), so
+        # it is spliced in with chr(0).
+        if "\x00" in value:
+            return "(" + " || chr(0) || ".join(literal(part) for part in value.split("\x00")) + ")"
         return "'" + value.replace("'", "''") + "'"
     raise TypeError(f"cannot render {type(value).__name__} as SQL literal")
