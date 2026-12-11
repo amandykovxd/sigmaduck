@@ -39,6 +39,9 @@ dev = [
   "types-PyYAML",
 ]
 
+[project.scripts]
+sigmaduck = "sigmaduck.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/amandykovxd/sigmaduck"
 Issues = "https://github.com/amandykovxd/sigmaduck/issues"

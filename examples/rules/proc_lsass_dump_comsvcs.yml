@@ -1,0 +1,17 @@
+title: LSASS Memory Dump Via Comsvcs MiniDump
+id: 6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e02
+status: experimental
+description: rundll32 calling comsvcs.dll MiniDump, a common way to dump LSASS memory.
+author: sigmaduck examples
+date: 2026-12-11
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    Image|endswith: '\rundll32.exe'
+    CommandLine|contains|all:
+      - 'comsvcs'
+      - 'minidump'
+  condition: selection
+level: critical

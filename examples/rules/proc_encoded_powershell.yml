@@ -1,0 +1,21 @@
+title: PowerShell With Encoded Command
+id: 6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e01
+status: experimental
+description: PowerShell started with an encoded command line (-enc / /enc / -EncodedCommand, any dash variant).
+author: sigmaduck examples
+date: 2026-12-11
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    - Image|endswith:
+        - '\powershell.exe'
+        - '\pwsh.exe'
+    - OriginalFileName: 'PowerShell.EXE'
+  selection_cli:
+    CommandLine|windash|contains:
+      - ' -enc '
+      - ' -EncodedCommand '
+  condition: all of selection_*
+level: high

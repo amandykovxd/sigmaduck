@@ -1,0 +1,161 @@
+"""Command-line interface: ``sigmaduck compile | hunt | mappings``."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import decimal
+import json
+import sys
+import uuid
+from collections.abc import Sequence
+from typing import Any, TextIO
+
+from . import __version__
+from .compiler import Compiler
+from .engine import Dataset, Match, hunt, load_rules
+from .errors import SigmaDuckError
+from .mapping import IDENTITY, FieldMapping, builtin_mappings, load_mapping
+from .rule import load_rule
+
+
+def _json_default(o: Any) -> Any:
+    if isinstance(o, (datetime.datetime, datetime.date, datetime.time)):
+        return o.isoformat()
+    if isinstance(o, (decimal.Decimal, uuid.UUID, datetime.timedelta)):
+        return str(o)
+    if isinstance(o, (bytes, bytearray)):
+        return base64.b64encode(bytes(o)).decode("ascii")
+    return str(o)
+
+
+def _mapping(arg: str | None) -> FieldMapping:
+    return IDENTITY if arg is None else load_mapping(arg)
+
+
+def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
+    mapping = _mapping(ns.mapping)
+    schema = Dataset(ns.data) if ns.data else None
+    compiler = Compiler(mapping, schema=schema, keyword_fields=[(k,) for k in ns.keyword_field] if ns.keyword_field else None)
+    rc = 0
+    for i, path in enumerate(ns.rules):
+        try:
+            rule = load_rule(path)
+            compiled = compiler.compile(rule)
+        except (SigmaDuckError, OSError) as e:
+            print(f"{path}: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        q = compiled.query(ns.table)
+        if i:
+            out.write("\n")
+        out.write(f"-- {rule.title}" + (f" ({rule.id})" if rule.id else "") + "\n")
+        if compiled.missing_columns:
+            out.write("-- columns not in data (treated as no match): " + ", ".join(".".join(p) for p in sorted(compiled.missing_columns)) + "\n")
+        if ns.params:
+            out.write(q.text() + ";\n")
+            out.write("-- params: " + json.dumps(q.params(), ensure_ascii=False) + "\n")
+        else:
+            out.write(q.inline() + ";\n")
+    return rc
+
+
+def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
+    mapping = _mapping(ns.mapping)
+    rules, failures = load_rules(ns.rules)
+    if ns.level:
+        order = ["informational", "low", "medium", "high", "critical"]
+        floor = order.index(ns.level)
+        rules = [r for r in rules if r.level in order and order.index(r.level) >= floor]
+    dataset = Dataset(ns.data)
+    sink = open(ns.output, "w", encoding="utf-8") if ns.output else out  # noqa: SIM115
+    counts: dict[str, int] = {}
+
+    def on_match(m: Match) -> None:
+        if ns.format == "jsonl":
+            rec = {"rule": {"id": m.rule.id, "title": m.rule.title, "level": m.rule.level}, "event": m.event}
+            sink.write(json.dumps(rec, default=_json_default, ensure_ascii=False) + "\n")
+        counts[m.rule.display_id] = counts.get(m.rule.display_id, 0) + 1
+
+    try:
+        res = hunt(dataset, rules, mapping, on_match=on_match, mode=ns.mode, batch_size=ns.batch_size, load_failures=failures)
+    finally:
+        if ns.output:
+            sink.close()
+    if ns.format == "table":
+        hits = [s for s in res.statuses if s.matches]
+        hits.sort(key=lambda s: (-s.matches, s.rule.title))
+        w = max([len("rule")] + [len(s.rule.title[:80]) for s in hits])
+        out.write(f"{'matches':>8}  {'level':<13} {'rule':<{w}}  id\n")
+        for s in hits:
+            out.write(f"{s.matches:>8}  {(s.rule.level or '-'):<13} {s.rule.title[:80]:<{w}}  {s.rule.id or '-'}\n")
+    err = sys.stderr
+    run = res.by_status("run")
+    print(
+        f"[sigmaduck] {len(run)} rules run in {res.queries} queries, {res.total_matches} matches, "
+        f"{res.elapsed_s:.2f}s; skipped {len(res.by_status('skipped'))}, unsupported {len(res.by_status('unsupported'))}, "
+        f"errors {len(res.by_status('error'))}, unparseable files {len(res.load_failures)}",
+        file=err,
+    )
+    if ns.verbose:
+        for s in res.statuses:
+            if s.status != "run":
+                print(f"  {s.status:11s} {s.rule.source}: {s.reason}", file=err)
+        for f in res.load_failures:
+            print(f"  load-fail   {f.path}: {f.error}", file=err)
+    return 0
+
+
+def cmd_mappings(ns: argparse.Namespace, out: TextIO) -> int:
+    for name in builtin_mappings():
+        m = load_mapping(name)
+        out.write(f"{name}: {m.description}\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="sigmaduck", description="Compile Sigma rules to DuckDB SQL and hunt over JSONL/Parquet logs.")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    c = sub.add_parser("compile", help="print the SQL for one or more rules")
+    c.add_argument("rules", nargs="+", help="rule file(s)")
+    c.add_argument("--mapping", "-m", help="mapping YAML file or built-in name (see 'sigmaduck mappings')")
+    c.add_argument("--data", "-d", action="append", help="compile against the schema of these files (column types, missing columns)")
+    c.add_argument("--table", default="events", help="table name used in FROM (default: events)")
+    c.add_argument("--keyword-field", action="append", help="column(s) searched by keyword detections")
+    c.add_argument("--params", action="store_true", help="print '?' placeholders plus a JSON parameter list instead of inlined literals")
+    c.set_defaults(func=cmd_compile)
+
+    h = sub.add_parser("hunt", help="run rules over JSONL / Parquet files")
+    h.add_argument("--rules", "-r", action="append", required=True, help="rule file or directory (repeatable)")
+    h.add_argument("--data", "-d", action="append", required=True, help="data file or glob, .parquet / .jsonl / .ndjson / .json (repeatable)")
+    h.add_argument("--mapping", "-m", help="mapping YAML file or built-in name")
+    h.add_argument(
+        "--format", "-f", choices=["jsonl", "table", "none"], default="jsonl", help="jsonl: one line per (event, rule) match; table: match counts per rule"
+    )
+    h.add_argument("--output", "-o", help="write JSONL matches to this file instead of stdout")
+    h.add_argument("--mode", choices=["batch", "per-rule"], default="batch", help="batch: many rules per table scan (default); per-rule: one query per rule")
+    h.add_argument("--batch-size", type=int, default=250, help="rules per scan in batch mode (default 250)")
+    h.add_argument("--level", choices=["informational", "low", "medium", "high", "critical"], help="only run rules at or above this level")
+    h.add_argument("--verbose", "-v", action="store_true", help="list skipped/unsupported rules on stderr")
+    h.set_defaults(func=cmd_hunt)
+
+    m = sub.add_parser("mappings", help="list built-in mappings")
+    m.set_defaults(func=cmd_mappings)
+    return p
+
+
+def main(argv: Sequence[str] | None = None, out: TextIO | None = None) -> int:
+    ns = build_parser().parse_args(argv)
+    try:
+        rc: int = ns.func(ns, out or sys.stdout)
+        return rc
+    except (SigmaDuckError, OSError) as e:
+        print(f"sigmaduck: error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

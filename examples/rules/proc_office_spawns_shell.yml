@@ -1,0 +1,23 @@
+title: Office Application Spawning A Shell
+id: 6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e03
+status: experimental
+description: Word/Excel/PowerPoint starting cmd, PowerShell or a script host.
+author: sigmaduck examples
+date: 2026-12-11
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_parent:
+    ParentImage|endswith:
+      - '\WINWORD.EXE'
+      - '\EXCEL.EXE'
+      - '\POWERPNT.EXE'
+  selection_child:
+    Image|endswith:
+      - '\cmd.exe'
+      - '\powershell.exe'
+      - '\wscript.exe'
+      - '\cscript.exe'
+  condition: selection_parent and selection_child
+level: high
