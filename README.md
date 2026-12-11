@@ -1,13 +1,170 @@
 # sigmaduck
 
-Compile [Sigma](https://github.com/SigmaHQ/sigma) detection rules to DuckDB SQL and run them over JSONL / Parquet logs.
+[![CI](https://github.com/amandykovxd/sigmaduck/actions/workflows/ci.yml/badge.svg)](https://github.com/amandykovxd/sigmaduck/actions/workflows/ci.yml)
 
-Status: early. The library (rule loader, condition parser, modifier handling, SQL compiler,
-field mappings) works and is tested; the command-line interface and a coverage report against
-the SigmaHQ rule set are in progress.
+Compile [Sigma](https://github.com/SigmaHQ/sigma) detection rules to DuckDB SQL and run
+them over JSONL / Parquet log files: detection-as-code for batch hunting over logs you
+already have on disk or in object storage, with no SIEM involved.
+
+```sh
+sigmaduck hunt --rules sigma/rules/windows --data 'logs/2026-12-*/*.parquet' --mapping windows > matches.jsonl
+```
+
+Status: **early (pre-0.1)**. The compiler, CLI and tests work; the interfaces may still
+change. Not published on PyPI. Install from source (see below).
+
+## Why
+
+Sigma rules usually reach logs through a SIEM: a backend turns them into that SIEM's
+query language. Often, though, the logs are just files: an incident-response
+collection, an export from a data lake, a few weeks of EVTX converted to Parquet. DuckDB
+reads those formats directly, runs on a laptop, and is a good engine for columnar batch
+scans. sigmaduck is the missing piece in between: a Sigma-to-DuckDB-SQL compiler that
+knows the details of Sigma semantics (escaping, case-insensitivity, null handling,
+modifiers) and is tested for them.
+
+### How this relates to pySigma
+
+[pySigma](https://github.com/SigmaHQ/pySigma) is the reference Sigma toolchain, with
+processing pipelines and many backends. sigmaduck does not use it. It has its own
+parser and condition grammar because it targets one engine and does things specific to
+it: it compiles against the actual schema of the data (column types, STRUCT fields,
+columns that don't exist), turns value lists into RE2 alternations, and runs many
+rules per scan. It is much smaller than pySigma and supports fewer things: no
+processing-pipeline language, no correlation rules, no other backends. If you need a
+SIEM query, use pySigma.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    R[Sigma rule YAML] --> L[rule.py<br/>typed model]
+    L --> C[condition.py<br/>recursive-descent parser]
+    M[mapping YAML<br/>log sources + fields] --> K
+    L --> K[compiler.py<br/>modifiers to boolean tree<br/>constant folding, regex merging]
+    C --> K
+    D[(JSONL / Parquet<br/>files or globs)] --> V[engine.Dataset<br/>DuckDB view + schema]
+    V -- column types,<br/>missing columns --> K
+    K --> S[SQL text + bound params]
+    S --> H[engine.hunt<br/>N rules per scan]
+    V --> H
+    H --> O[JSONL matches / table]
+```
+
+- **`rule.py`** loads YAML into `AllOf` (maps), `AnyOf` (lists) and `DetectionItem`
+  (`field|mod1|mod2: values`). Values stay raw until the modifiers say what they are.
+- **`condition.py`** is a hand-written recursive-descent parser with the spec's
+  precedence (`or` < `and` < `not` < `x of` < parentheses).
+- **`compiler.py`** applies modifiers in order and builds a small boolean tree, folds
+  constants (a missing column is `FALSE`), merges ORed string matches on one column into
+  one regex, and pretty-prints SQL. All values become `Param`s, rendered as `?`.
+- **`mapping.py`** chooses, for a rule's `logsource`, the extra conditions (e.g.
+  `Channel` + `EventID`) and the column names. If several entries match (Sysmon EID 1 and
+  Security 4688 both provide `process_creation`), the rule is compiled once per entry
+  and the results are ORed.
+- **`engine.py`** creates a DuckDB view over the files (`union_by_name`), answers the
+  compiler's schema questions and runs the rules.
+
+## Install
+
+```sh
+git clone https://github.com/amandykovxd/sigmaduck && cd sigmaduck
+python -m venv .venv && . .venv/bin/activate   # Python >= 3.10
+pip install -e .                               # dependencies: duckdb, PyYAML
+```
+
+## Usage
+
+These outputs come from the files in [`examples/`](examples/): six hand-written rules
+and 14 Sysmon/Security events. `tests/test_examples.py` pins the same results.
+
+### `compile`: print the SQL
+
+```text
+$ sigmaduck compile -m windows examples/rules/proc_encoded_powershell.yml
+-- PowerShell With Encoded Command (6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e01)
+SELECT *
+FROM "events"
+WHERE (
+  (
+    coalesce("Channel" ILIKE 'Microsoft-Windows-Sysmon/Operational' ESCAPE '\', FALSE)
+    AND coalesce("EventID" ILIKE '1' ESCAPE '\', FALSE)
+    AND (
+      coalesce(regexp_matches("Image", '(?is)(?:\\powershell\.exe$|\\pwsh\.exe$)'), FALSE)
+      OR coalesce("OriginalFileName" ILIKE 'PowerShell.EXE' ESCAPE '\', FALSE)
+    )
+    AND coalesce(
+      (
+        regexp_matches("CommandLine", '(?is)(?: \-enc | \/enc | –enc | —enc | ―enc )')
+        OR regexp_matches("CommandLine", '(?is)(?: \-EncodedCommand | \/EncodedCommand | –EncodedCommand | —EncodedCommand | ―EncodedCommand )')
+      ),
+      FALSE
+    )
+  )
+  OR (
+    coalesce("Channel" ILIKE 'Security' ESCAPE '\', FALSE)
+    AND coalesce("EventID" ILIKE '4688' ESCAPE '\', FALSE)
+    AND (
+      coalesce(regexp_matches("NewProcessName", '(?is)(?:\\powershell\.exe$|\\pwsh\.exe$)'), FALSE)
+      OR coalesce("OriginalFileName" ILIKE 'PowerShell.EXE' ESCAPE '\', FALSE)
+    )
+    AND coalesce(
+      ...same CommandLine test...
+    )
+  )
+);
+```
+
+(The last block is shortened here.) Without `--data`, every column is assumed to be
+VARCHAR, so `EventID` is compared as text. With `--data logs.parquet` the compiler uses
+the real types (`"EventID" = 1`) and reports columns the data doesn't have. `--params`
+prints `?` placeholders and a JSON list of parameters, which is what `hunt` executes.
+
+### `hunt`: run rules over files
+
+```text
+$ sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows -f table
+[sigmaduck] 6 rules run in 1 queries, 9 matches, 0.13s; skipped 0, unsupported 0, errors 0, unparseable files 0
+ matches  level         rule                                               id
+       2  high          Office Application Spawning A Shell                6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e03
+       2  medium        Outbound Connection From Script Host To Public IP  6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e04
+       2  high          PowerShell With Encoded Command                    6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e01
+       1  high          Certutil Used To Download A File                   6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e06
+       1  critical      LSASS Memory Dump Via Comsvcs MiniDump             6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e02
+       1  medium        Run Key Pointing To User-Writable Folder           6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e05
+```
+
+The default output is one JSON line per (event, rule) match:
+
+```text
+$ sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows --level critical 2>/dev/null
+{"rule": {"id": "6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e02", "title": "LSASS Memory Dump Via Comsvcs MiniDump", "level": "critical"}, "event": {"Channel": "Microsoft-Windows-Sysmon/Operational", "EventID": 1, "UtcTime": "2026-12-01T09:12:44.870000", "Image": "C:\\Windows\\System32\\rundll32.exe", "OriginalFileName": "RUNDLL32.EXE", "CommandLine": "rundll32.exe C:\\Windows\\System32\\comsvcs.dll, MiniDump 624 C:\\Users\\Public\\l.dmp full", ... }}
+```
+
+(Shortened; the real line includes every column, `null` where the event has no value.)
+`--data` accepts globs and can be repeated. `-v` lists rules that were skipped and why
+(log source not in the mapping, unsupported feature, every referenced column missing).
+
+### `coverage`: what compiles, what doesn't, and why
+
+```text
+$ sigmaduck coverage -r .sigmahq/rules-emerging-threats
+472/474 rules OK (99.58%)
+  unsupported  2
+  invalid      0
+  sql-error    0
+reasons:
+      2  modifier:expand
+```
+
+"OK" means that the rule parsed and compiled, DuckDB's RE2 accepted every regex, and
+the SQL ran on a one-row table that has every referenced column. It does **not** mean
+the rule matches the same events as other backends would; the regression samples
+below are the evidence for that.
+
+### Python API
 
 ```python
-import duckdb
 from sigmaduck import Compiler, load_mapping, load_rule
 from sigmaduck.engine import Dataset
 
@@ -15,7 +172,152 @@ ds = Dataset(["logs/*.parquet"])
 compiled = Compiler(load_mapping("windows"), schema=ds).compile(load_rule("rule.yml"))
 q = compiled.query(ds.view)
 rows = ds.con.execute(q.text(), q.params()).fetchall()  # values are bound parameters
-print(q.inline())  # readable SQL with escaped literals
 ```
 
-License: MIT.
+## Results against SigmaHQ
+
+Measured against SigmaHQ/sigma at commit
+[`97a340d`](https://github.com/SigmaHQ/sigma/tree/97a340da810a1dc0a0f937caf462c912a9923528)
+(master, 2026-12-10), pinned in `scripts/fetch_sigmahq.sh`. CI re-runs both checks on every push
+(job `sigmahq`, results in the job summary).
+
+**Coverage** (compile + execute in DuckDB, identity mapping):
+
+| directory | OK / total | not OK |
+|---|---:|---|
+| `rules/` | 3163 / 3163 (100%) | none |
+| `rules-emerging-threats/` | 472 / 474 | 2 use `\|expand` placeholders |
+| `rules-threat-hunting/` | 141 / 141 | |
+| `rules-compliance/` | 3 / 3 | |
+| `rules-placeholder/` | 1 / 25 | `\|expand`: works once placeholder values are given in a mapping |
+| all of the above | 3780 / 3806 (99.3%) | 26 × `expand` |
+
+The `unsupported/` and `deprecated/` folders aren't counted. `unsupported/` is mostly
+legacy `| count() by` aggregations, which sigmaduck rejects.
+
+**Regression samples.** SigmaHQ includes real event samples for 474 rules
+(`regression_data/`: an EVTX file plus a JSON rendering, and the expected number of
+matches). `scripts/sigmahq_regression.py` flattens each JSON sample to one row per event
+(EventData fields plus `EventID`, `Channel`, `Provider_Name`, `Computer`), loads it with
+DuckDB and runs the rule with the `windows` mapping, so log-source conditions are part
+of the test:
+
+- 472 / 474 produce exactly the expected match count.
+- 2 / 474 produce *more* matches than `match_count` (2 instead of 1). In both, the
+  sample contains two events that each satisfy the rule; I checked the EVTX files with
+  python-evtx. SigmaHQ's own runner reports this case as a warning, not an error.
+
+These samples only test positive matches. As an extra check, all 2,671 rules that
+apply to the combined 510 sample events were run against all of them: every sample was
+still matched by its own rule, and there were 487 matches on other rules' samples.
+These are mostly broad rules such as "Non Interactive PowerShell Process Spawned".
+I spot-checked them but did not review all of them.
+
+## Benchmark
+
+Run with `python benchmarks/bench.py --events 10000000 --rules .sigmahq/rules/windows --repeat 1`
+on **Apple M4 (10 cores), 16 GiB RAM, macOS (Darwin 27.0), Python 3.12.13, DuckDB 2.0.1**.
+The data is 10,000,000 synthetic Sysmon/Security-like events, 90 MiB of zstd Parquet,
+generated by the script. 1,432 of the 2,426 SigmaHQ `rules/windows` rules apply to its
+schema and log sources. The rest are skipped because their log source isn't in the data
+or every column they reference is missing. Each configuration ran once (`--repeat 1`).
+
+| run | rules | wall time | rules/s | rule × event evaluations/s | matches |
+|---|---:|---:|---:|---:|---:|
+| `hunt`, batch mode (10 rules/scan), all runnable rules | 1,432 | 308.8 s | 4.6 | 46 M | 5,125,249 |
+| batch mode, first 50 rules | 50 | 2.17 s | 23 | 230 M | 0 |
+| one query per rule, same 50 rules | 50 | 1.22 s | 41 | 410 M | 0 |
+
+How to read these numbers:
+
+- Times are end to end: compile against the schema, DuckDB execution, and converting every
+  matched row to a Python dict. The synthetic data uses a small vocabulary, so a few broad
+  rules match millions of events (5.1 M matches in total). Turning those rows into Python
+  objects is part of the 309 s. Real data with fewer hits will behave differently.
+- Merging value lists into one RE2 regex was the largest single gain: on 1 M events the
+  same full run took 326 s with separate `ILIKE`s and 88 s with merged regexes (250
+  rules per scan in both cases; both runs found the same 512,802 matches).
+- Putting many rules in one scan did **not** help, because evaluation, not I/O, is the
+  bottleneck. On 1 M events, 10 rules per scan took 32.7 s and one query per rule took
+  38.6 s, and wider batches got steadily slower (250 per scan: 88 s). The default is
+  now 10. See issue #9.
+- No other engine was benchmarked for comparison.
+
+## Matching semantics
+
+| Sigma | SQL | notes |
+|---|---|---|
+| `field: value` | `"field" ILIKE ? ESCAPE '\'` | case-insensitive; `%` and `_` in values are escaped |
+| `*`, `?` wildcards, `\*`, `\?`, `\\` | `%`, `_` / literal | escaping per spec; a lone `\` is literal |
+| `\|contains` `\|startswith` `\|endswith` | wildcards added | |
+| list of values | `OR`; with `\|all`, `AND` | 2+ ORed string matches on one column become `regexp_matches(col, '(?is)(?:a$\|b$)')` |
+| `\|cased` | `LIKE` / `=` | |
+| `\|re` (`\|i` `\|m` `\|s`) | `regexp_matches` (RE2, unanchored) | case-sensitive by default; RE2 has no lookaround/backreferences, `coverage` reports such rules |
+| `null` / `''` | `IS NULL` / `= ''` | |
+| `\|exists: true/false` | `IS NOT NULL` / `IS NULL` | a column absent from the data counts as not existing |
+| numbers | `=` if the column is numeric, else text comparison | |
+| `\|gt` `\|gte` `\|lt` `\|lte` | numeric comparison, `TRY_CAST` for text columns | |
+| `\|neq` | `NOT (...)` | events without the field count as "different" |
+| `\|windash` | 5 dash variants (`-` `/` `–` `—` `―`) at word starts | same rule as pySigma |
+| `\|base64` `\|base64offset` `\|utf16le/wide/utf16be/utf16` | encoded values | matched **case-sensitively** (base64 is case-sensitive); a deliberate deviation from "everything is case-insensitive" |
+| `\|cidr` | IPv4: octet-prefix tests; IPv6: address text expanded in SQL, groups compared | no `inet` extension needed; text must be a plain address (no `::ffff:1.2.3.4`, no `%zone`) |
+| `\|fieldref` (`\|contains` etc.) | column-to-column comparison | |
+| `\|expand` | values from `placeholders:` in the mapping | unsupported without them |
+| `\|minute` ... `\|year` | `date_part(..., TRY_CAST(col AS TIMESTAMP))` | |
+| keyword lists | substring search over `keyword_fields`, or every VARCHAR column | `\|all` keywords may be found in different columns |
+| `not selection` | | every detection item is `coalesce(..., FALSE)`, so a missing/NULL field doesn't match and `not` does |
+| a field the data doesn't have | `FALSE` | reported by `compile --data` and `hunt -v` |
+
+## Supported features
+
+| feature | status |
+|---|---|
+| detection maps, lists, keyword lists, `'\|all'` keywords | supported |
+| conditions: `and` `or` `not` `()` `1 of` `all of` `any of` `N of` `them`, condition lists | supported |
+| modifiers listed above | supported |
+| placeholders (`\|expand`) | only with values in a mapping file |
+| log-source mapping (conditions + field renames, STRUCT paths) | supported, YAML; one built-in `windows` mapping |
+| legacy aggregations (`\| count() by x > n`), `timeframe` | **not supported** (rejected) |
+| correlation rules, Sigma filters, multi-document (`action: global`) rules | **not supported** (rejected) |
+| pySigma processing pipelines | **not supported**; sigmaduck has its own simpler mapping format |
+| other SQL engines | no; the SQL uses DuckDB functions |
+
+## Limitations
+
+- **Mappings are the weak spot.** Only the built-in `windows` mapping exists, for a
+  flat layout (one column per EventData field, plus `Channel` and `EventID`). For 4688
+  events only `Image` and `ParentImage` are renamed; Sysmon-only fields such as `User`,
+  `IntegrityLevel` or hashes are not translated, so rules using them won't match 4688
+  events. There are no mappings yet for ECS, OCSF, Linux auditd or cloud logs.
+- **Unicode case-insensitivity** follows DuckDB `ILIKE` for single values and RE2 `(?i)`
+  for merged lists. The two agree for ordinary letters including accented ones (tested),
+  but may differ for unusual case pairs (e.g. `ſ`/`s`, final sigma).
+- **`exists`** cannot tell a field that is missing from one that is `null`: in a columnar
+  table both are NULL.
+- Value types follow PyYAML (YAML 1.1), the same as pySigma: unquoted `0x17` is the
+  number 23, unquoted `yes` is `true`. SigmaHQ rules quote such values.
+- Keyword detections search columns, not a raw message, so a keyword split across two
+  columns won't match.
+- Only the positive regression samples check behaviour against SigmaHQ; there is no
+  differential test against pySigma output yet.
+- Performance work is basic (see benchmark): there is no rule de-duplication across
+  rules, no pre-filtering by log source before evaluating rules, and no parallelism
+  beyond DuckDB's own.
+
+## Roadmap
+
+Open items are tracked as [GitHub issues](https://github.com/amandykovxd/sigmaduck/issues):
+more built-in mappings (ECS, flat Winlogbeat, auditd), pre-filtering events by log-source
+condition before evaluating rules, `count() by` aggregations as `GROUP BY` windows,
+correlation rules, Parquet output for matches, and a differential test against pySigma.
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: `pip install -e ".[dev]"`, then
+`pytest`, `ruff check .`, `mypy`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Sigma rules are not included. The SigmaHQ rules used in
+CI are fetched at test time and are under the
+[Detection Rule License](https://github.com/SigmaHQ/Detection-Rule-License).
