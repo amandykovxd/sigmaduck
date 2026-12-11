@@ -1,0 +1,354 @@
+# Built-in mapping for Windows event logs flattened to one column per field:
+# EventData fields under their own names (Sysmon field names are the Sigma taxonomy)
+# plus the System fields EventID and Channel. That is the layout you get from
+# flattening `evtx_dump -o jsonl` output, or from Winlogbeat after renaming
+# winlog.event_data.* / winlog.channel / winlog.event_id.
+#
+# * Sysmon categories are selected by Channel + EventID.
+# * process_creation additionally matches Security 4688, with Image and ParentImage
+#   renamed. Other Sysmon-only fields (User, IntegrityLevel, ProcessId, hashes...)
+#   have different names or formats in 4688 and are NOT mapped: rules using them
+#   will not match 4688 events.
+# * Keyword (full-text) detections search every VARCHAR column of the data.
+# * A rule with only `product: windows` falls back to all events.
+# * service: X rules are selected by Channel. The service -> channel table follows
+#   pySigma's windows_logsource_mapping (sigma/pipelines/common.py).
+name: windows
+description: Windows event logs (Sysmon categories, Security 4688, channels by service) with flat columns
+unmapped_fields: passthrough
+unmatched_logsource: skip
+logsources:
+  - name: sysmon_process_creation
+    product: windows
+    category: process_creation
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 1}
+  - name: sysmon_file_change
+    product: windows
+    category: file_change
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 2}
+  - name: sysmon_network_connection
+    product: windows
+    category: network_connection
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 3}
+  - name: sysmon_sysmon_status
+    product: windows
+    category: sysmon_status
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: [4, 16]}
+  - name: sysmon_process_termination
+    product: windows
+    category: process_termination
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 5}
+  - name: sysmon_driver_load
+    product: windows
+    category: driver_load
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 6}
+  - name: sysmon_image_load
+    product: windows
+    category: image_load
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 7}
+  - name: sysmon_create_remote_thread
+    product: windows
+    category: create_remote_thread
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 8}
+  - name: sysmon_raw_access_thread
+    product: windows
+    category: raw_access_thread
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 9}
+  - name: sysmon_process_access
+    product: windows
+    category: process_access
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 10}
+  - name: sysmon_file_event
+    product: windows
+    category: file_event
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 11}
+  - name: sysmon_registry_add
+    product: windows
+    category: registry_add
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 12}
+  - name: sysmon_registry_delete
+    product: windows
+    category: registry_delete
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 12}
+  - name: sysmon_registry_set
+    product: windows
+    category: registry_set
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 13}
+  - name: sysmon_registry_rename
+    product: windows
+    category: registry_rename
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 14}
+  - name: sysmon_registry_event
+    product: windows
+    category: registry_event
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: [12, 13, 14]}
+  - name: sysmon_create_stream_hash
+    product: windows
+    category: create_stream_hash
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 15}
+  - name: sysmon_pipe_created
+    product: windows
+    category: pipe_created
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: [17, 18]}
+  - name: sysmon_wmi_event
+    product: windows
+    category: wmi_event
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: [19, 20, 21]}
+  - name: sysmon_dns_query
+    product: windows
+    category: dns_query
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 22}
+  - name: sysmon_file_delete
+    product: windows
+    category: file_delete
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: [23, 26]}
+  - name: sysmon_clipboard_capture
+    product: windows
+    category: clipboard_capture
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 24}
+  - name: sysmon_process_tampering
+    product: windows
+    category: process_tampering
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 25}
+  - name: sysmon_file_block_executable
+    product: windows
+    category: file_block_executable
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 27}
+  - name: sysmon_file_block_shredding
+    product: windows
+    category: file_block_shredding
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 28}
+  - name: sysmon_file_executable_detected
+    product: windows
+    category: file_executable_detected
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 29}
+  - name: sysmon_sysmon_error
+    product: windows
+    category: sysmon_error
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational", EventID: 255}
+  - name: security_4688_process_creation
+    product: windows
+    category: process_creation
+    conditions: {Channel: Security, EventID: 4688}
+    fields:
+      Image: NewProcessName
+      ParentImage: ParentProcessName
+  - name: ps_module
+    product: windows
+    category: ps_module
+    conditions: {Channel: ["Microsoft-Windows-PowerShell/Operational", "PowerShellCore/Operational"], EventID: 4103}
+  - name: ps_script
+    product: windows
+    category: ps_script
+    conditions: {Channel: ["Microsoft-Windows-PowerShell/Operational", "PowerShellCore/Operational"], EventID: 4104}
+  - name: ps_classic_start
+    product: windows
+    category: ps_classic_start
+    conditions: {Channel: "Windows PowerShell", EventID: 400}
+  - name: ps_classic_provider_start
+    product: windows
+    category: ps_classic_provider_start
+    conditions: {Channel: "Windows PowerShell", EventID: 600}
+  - name: ps_classic_script
+    product: windows
+    category: ps_classic_script
+    conditions: {Channel: "Windows PowerShell", EventID: 800}
+  - name: service_security
+    product: windows
+    service: security
+    conditions: {Channel: "Security"}
+  - name: service_application
+    product: windows
+    service: application
+    conditions: {Channel: "Application"}
+  - name: service_system
+    product: windows
+    service: system
+    conditions: {Channel: "System"}
+  - name: service_sysmon
+    product: windows
+    service: sysmon
+    conditions: {Channel: "Microsoft-Windows-Sysmon/Operational"}
+  - name: service_powershell
+    product: windows
+    service: powershell
+    conditions: {Channel: ["Microsoft-Windows-PowerShell/Operational", "PowerShellCore/Operational"]}
+  - name: service_powershell-classic
+    product: windows
+    service: powershell-classic
+    conditions: {Channel: "Windows PowerShell"}
+  - name: service_taskscheduler
+    product: windows
+    service: taskscheduler
+    conditions: {Channel: "Microsoft-Windows-TaskScheduler/Operational"}
+  - name: service_wmi
+    product: windows
+    service: wmi
+    conditions: {Channel: "Microsoft-Windows-WMI-Activity/Operational"}
+  - name: service_dns-server
+    product: windows
+    service: dns-server
+    conditions: {Channel: "DNS Server"}
+  - name: service_dns-server-audit
+    product: windows
+    service: dns-server-audit
+    conditions: {Channel: "Microsoft-Windows-DNS-Server/Audit"}
+  - name: service_dns-server-analytic
+    product: windows
+    service: dns-server-analytic
+    conditions: {Channel: "Microsoft-Windows-DNS-Server/Analytical"}
+  - name: service_driver-framework
+    product: windows
+    service: driver-framework
+    conditions: {Channel: "Microsoft-Windows-DriverFrameworks-UserMode/Operational"}
+  - name: service_ntlm
+    product: windows
+    service: ntlm
+    conditions: {Channel: "Microsoft-Windows-NTLM/Operational"}
+  - name: service_adfs
+    product: windows
+    service: adfs
+    conditions: {Channel: "AD FS/Admin"}
+  - name: service_dhcp
+    product: windows
+    service: dhcp
+    conditions: {Channel: "Microsoft-Windows-DHCP-Server/Operational"}
+  - name: service_msexchange-management
+    product: windows
+    service: msexchange-management
+    conditions: {Channel: "MSExchange Management"}
+  - name: service_applocker
+    product: windows
+    service: applocker
+    conditions: {Channel: ["Microsoft-Windows-AppLocker/MSI and Script", "Microsoft-Windows-AppLocker/EXE and DLL", "Microsoft-Windows-AppLocker/Packaged app-Deployment", "Microsoft-Windows-AppLocker/Packaged app-Execution"]}
+  - name: service_printservice-admin
+    product: windows
+    service: printservice-admin
+    conditions: {Channel: "Microsoft-Windows-PrintService/Admin"}
+  - name: service_printservice-operational
+    product: windows
+    service: printservice-operational
+    conditions: {Channel: "Microsoft-Windows-PrintService/Operational"}
+  - name: service_codeintegrity-operational
+    product: windows
+    service: codeintegrity-operational
+    conditions: {Channel: "Microsoft-Windows-CodeIntegrity/Operational"}
+  - name: service_smbclient-security
+    product: windows
+    service: smbclient-security
+    conditions: {Channel: "Microsoft-Windows-SmbClient/Security"}
+  - name: service_firewall-as
+    product: windows
+    service: firewall-as
+    conditions: {Channel: "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall"}
+  - name: service_bits-client
+    product: windows
+    service: bits-client
+    conditions: {Channel: "Microsoft-Windows-Bits-Client/Operational"}
+  - name: service_windefend
+    product: windows
+    service: windefend
+    conditions: {Channel: "Microsoft-Windows-Windows Defender/Operational"}
+  - name: service_terminalservices-localsessionmanager
+    product: windows
+    service: terminalservices-localsessionmanager
+    conditions: {Channel: "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"}
+  - name: service_servicebus-client
+    product: windows
+    service: servicebus-client
+    conditions: {Channel: ["Microsoft-ServiceBus-Client/Operational", "Microsoft-ServiceBus-Client/Admin"]}
+  - name: service_microsoft-servicebus-client
+    product: windows
+    service: microsoft-servicebus-client
+    conditions: {Channel: ["Microsoft-ServiceBus-Client/Operational", "Microsoft-ServiceBus-Client/Admin"]}
+  - name: service_ldap
+    product: windows
+    service: ldap
+    conditions: {Channel: "Microsoft-Windows-LDAP-Client/Debug"}
+  - name: service_ldap_debug
+    product: windows
+    service: ldap_debug
+    conditions: {Channel: "Microsoft-Windows-LDAP-Client/Debug"}
+  - name: service_security-mitigations
+    product: windows
+    service: security-mitigations
+    conditions: {Channel: ["Microsoft-Windows-Security-Mitigations/Kernel Mode", "Microsoft-Windows-Security-Mitigations/User Mode"]}
+  - name: service_diagnosis-scripted
+    product: windows
+    service: diagnosis-scripted
+    conditions: {Channel: "Microsoft-Windows-Diagnosis-Scripted/Operational"}
+  - name: service_shell-core
+    product: windows
+    service: shell-core
+    conditions: {Channel: "Microsoft-Windows-Shell-Core/Operational"}
+  - name: service_openssh
+    product: windows
+    service: openssh
+    conditions: {Channel: "OpenSSH/Operational"}
+  - name: service_bitlocker
+    product: windows
+    service: bitlocker
+    conditions: {Channel: "Microsoft-Windows-BitLocker/BitLocker Management"}
+  - name: service_vhdmp
+    product: windows
+    service: vhdmp
+    conditions: {Channel: "Microsoft-Windows-VHDMP/Operational"}
+  - name: service_appxdeployment-server
+    product: windows
+    service: appxdeployment-server
+    conditions: {Channel: "Microsoft-Windows-AppXDeploymentServer/Operational"}
+  - name: service_lsa-server
+    product: windows
+    service: lsa-server
+    conditions: {Channel: "Microsoft-Windows-LSA/Operational"}
+  - name: service_appxpackaging-om
+    product: windows
+    service: appxpackaging-om
+    conditions: {Channel: "Microsoft-Windows-AppxPackaging/Operational"}
+  - name: service_dns-client
+    product: windows
+    service: dns-client
+    conditions: {Channel: "Microsoft-Windows-DNS Client Events/Operational"}
+  - name: service_appmodel-runtime
+    product: windows
+    service: appmodel-runtime
+    conditions: {Channel: "Microsoft-Windows-AppModel-Runtime/Admin"}
+  - name: service_capi2
+    product: windows
+    service: capi2
+    conditions: {Channel: "Microsoft-Windows-CAPI2/Operational"}
+  - name: service_certificateservicesclient-lifecycle-system
+    product: windows
+    service: certificateservicesclient-lifecycle-system
+    conditions: {Channel: "Microsoft-Windows-CertificateServicesClient-Lifecycle-System/Operational"}
+  - name: service_application-experience
+    product: windows
+    service: application-experience
+    conditions: {Channel: ["Microsoft-Windows-Application-Experience/Program-Telemetry", "Microsoft-Windows-Application-Experience/Program-Compatibility-Assistant"]}
+  - name: service_hyper-v-worker
+    product: windows
+    service: hyper-v-worker
+    conditions: {Channel: "Microsoft-Windows-Hyper-V-Worker"}
+  - name: service_iis-configuration
+    product: windows
+    service: iis-configuration
+    conditions: {Channel: "Microsoft-IIS-Configuration/Operational"}
+  - name: service_kernel-event-tracing
+    product: windows
+    service: kernel-event-tracing
+    conditions: {Channel: "Microsoft-Windows-Kernel-EventTracing"}
+  - name: service_kernel-shimengine
+    product: windows
+    service: kernel-shimengine
+    conditions: {Channel: ["Microsoft-Windows-Kernel-ShimEngine/Operational", "Microsoft-Windows-Kernel-ShimEngine/Diagnostic"]}
+  - name: service_ntfs
+    product: windows
+    service: ntfs
+    conditions: {Channel: "Microsoft-Windows-Ntfs/Operational"}
+  - name: service_sense
+    product: windows
+    service: sense
+    conditions: {Channel: "Microsoft-Windows-SENSE/Operational"}
+  - name: windows_any
+    product: windows
+    fallback: true
