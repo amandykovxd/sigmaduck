@@ -1,0 +1,198 @@
+"""Sigma rule model and YAML loader."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .errors import RuleParseError, UnsupportedFeature
+
+Scalar = str | int | float | bool | None
+
+
+@dataclass(frozen=True)
+class DetectionItem:
+    """One ``field|mod1|mod2: values`` entry, or a keyword list when ``field`` is None.
+
+    Values are kept exactly as YAML produced them; how they are interpreted (Sigma
+    wildcards, regex, CIDR, number...) depends on the modifiers and is decided by the
+    compiler.
+    """
+
+    field: str | None
+    modifiers: tuple[str, ...]
+    values: tuple[Scalar, ...]
+
+
+@dataclass(frozen=True)
+class AllOf:
+    """A YAML map: every item must match."""
+
+    items: tuple[SearchNode, ...]
+
+
+@dataclass(frozen=True)
+class AnyOf:
+    """A YAML list: at least one element must match."""
+
+    items: tuple[SearchNode, ...]
+
+
+SearchNode = DetectionItem | AllOf | AnyOf
+
+
+@dataclass(frozen=True)
+class LogSource:
+    product: str | None = None
+    category: str | None = None
+    service: str | None = None
+
+    def __str__(self) -> str:
+        parts = [f"{k}={v}" for k, v in (("product", self.product), ("category", self.category), ("service", self.service)) if v]
+        return ",".join(parts) or "(none)"
+
+
+@dataclass(frozen=True)
+class SigmaRule:
+    title: str
+    id: str | None
+    level: str | None
+    status: str | None
+    logsource: LogSource
+    detections: Mapping[str, SearchNode]
+    conditions: tuple[str, ...]
+    tags: tuple[str, ...] = ()
+    source: str | None = None
+    raw: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def display_id(self) -> str:
+        return self.id or self.title
+
+
+_NON_SEARCH_KEYS = frozenset({"condition", "timeframe"})
+
+
+def _parse_item(key: str, value: Any, where: str) -> DetectionItem:
+    if not isinstance(key, str):
+        # e.g. an unquoted integer key in YAML
+        key = str(key)
+    name, *mods = key.split("|")
+    modifiers = tuple(m.strip() for m in mods)
+    if any(not m for m in modifiers):
+        raise RuleParseError(f"{where}: empty modifier in {key!r}")
+    values = tuple(value) if isinstance(value, list) else (value,)
+    for v in values:
+        if isinstance(v, (dict, list)):
+            raise RuleParseError(f"{where}: nested {type(v).__name__} as value of {key!r}")
+        if not isinstance(v, (str, int, float, bool)) and v is not None:
+            # dates and other YAML types: Sigma treats values as strings
+            raise RuleParseError(f"{where}: unsupported value type {type(v).__name__} for {key!r}")
+    return DetectionItem(field=name or None, modifiers=modifiers, values=values)
+
+
+def _parse_map(m: Mapping[Any, Any], where: str) -> AllOf:
+    if not m:
+        raise RuleParseError(f"{where}: empty map")
+    return AllOf(tuple(_parse_item(k, v, where) for k, v in m.items()))
+
+
+def _parse_search(value: Any, where: str) -> SearchNode:
+    if isinstance(value, dict):
+        return _parse_map(value, where)
+    if isinstance(value, list):
+        if not value:
+            raise RuleParseError(f"{where}: empty list")
+        keywords: list[Scalar] = []
+        maps: list[SearchNode] = []
+        for el in value:
+            if isinstance(el, dict):
+                maps.append(_parse_map(el, where))
+            elif isinstance(el, list):
+                raise RuleParseError(f"{where}: nested list")
+            else:
+                keywords.append(el)
+        if keywords:
+            maps.insert(0, DetectionItem(None, (), tuple(keywords)))
+        return maps[0] if len(maps) == 1 else AnyOf(tuple(maps))
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return DetectionItem(None, (), (value,))
+    raise RuleParseError(f"{where}: unsupported search identifier of type {type(value).__name__}")
+
+
+def _opt_str(doc: Mapping[str, Any], key: str) -> str | None:
+    v = doc.get(key)
+    if v is None:
+        return None
+    return str(v)
+
+
+def parse_rule(doc: Any, source: str | None = None) -> SigmaRule:
+    """Build a :class:`SigmaRule` from an already-loaded YAML document."""
+    where = source or "<rule>"
+    if not isinstance(doc, dict):
+        raise RuleParseError(f"{where}: rule is not a YAML mapping")
+    if "correlation" in doc:
+        raise UnsupportedFeature("correlation-rule")
+    if "filter" in doc and "detection" not in doc:
+        raise UnsupportedFeature("sigma-filter")
+    if doc.get("action") in ("global", "reset", "repeat"):
+        raise UnsupportedFeature("multi-document-rule")
+    title = doc.get("title")
+    if not isinstance(title, str) or not title:
+        raise RuleParseError(f"{where}: missing title")
+    detection = doc.get("detection")
+    if not isinstance(detection, dict):
+        raise RuleParseError(f"{where}: missing or invalid detection")
+    cond = detection.get("condition")
+    if isinstance(cond, str):
+        conditions: tuple[str, ...] = (cond,)
+    elif isinstance(cond, list) and cond and all(isinstance(c, str) for c in cond):
+        conditions = tuple(cond)
+    else:
+        raise RuleParseError(f"{where}: missing or invalid condition")
+    if "timeframe" in detection:
+        # Only meaningful together with aggregations, which are rejected later; keep going.
+        pass
+    detections: dict[str, SearchNode] = {}
+    for name, value in detection.items():
+        if name in _NON_SEARCH_KEYS:
+            continue
+        detections[str(name)] = _parse_search(value, f"{where}: detection.{name}")
+    ls = doc.get("logsource") or {}
+    if not isinstance(ls, dict):
+        raise RuleParseError(f"{where}: logsource must be a mapping")
+    tags = doc.get("tags") or []
+    return SigmaRule(
+        title=title,
+        id=_opt_str(doc, "id"),
+        level=_opt_str(doc, "level"),
+        status=_opt_str(doc, "status"),
+        logsource=LogSource(_opt_str(ls, "product"), _opt_str(ls, "category"), _opt_str(ls, "service")),
+        detections=detections,
+        conditions=conditions,
+        tags=tuple(str(t) for t in tags) if isinstance(tags, list) else (),
+        source=source,
+        raw=doc,
+    )
+
+
+def load_rule_text(text: str, source: str | None = None) -> SigmaRule:
+    try:
+        docs = [d for d in yaml.safe_load_all(text) if d is not None]
+    except yaml.YAMLError as e:
+        raise RuleParseError(f"{source or '<rule>'}: invalid YAML: {e}") from e
+    if not docs:
+        raise RuleParseError(f"{source or '<rule>'}: empty file")
+    if len(docs) > 1:
+        raise UnsupportedFeature("multi-document-rule")
+    return parse_rule(docs[0], source)
+
+
+def load_rule(path: str | Path) -> SigmaRule:
+    p = Path(path)
+    return load_rule_text(p.read_text(encoding="utf-8"), str(p))
