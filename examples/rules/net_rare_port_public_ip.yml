@@ -1,0 +1,27 @@
+title: Outbound Connection From Script Host To Public IP
+id: 6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e04
+status: experimental
+description: wscript/cscript/mshta connecting to an address outside private and loopback ranges.
+author: sigmaduck examples
+date: 2026-12-11
+logsource:
+  category: network_connection
+  product: windows
+detection:
+  selection:
+    Image|endswith:
+      - '\wscript.exe'
+      - '\cscript.exe'
+      - '\mshta.exe'
+    Initiated: 'true'
+  filter_private:
+    DestinationIp|cidr:
+      - '10.0.0.0/8'
+      - '172.16.0.0/12'
+      - '192.168.0.0/16'
+      - '127.0.0.0/8'
+      - '::1/128'
+      - 'fc00::/7'
+      - 'fe80::/10'
+  condition: selection and not filter_private
+level: medium

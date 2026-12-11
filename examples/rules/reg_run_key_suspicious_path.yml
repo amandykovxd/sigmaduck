@@ -1,0 +1,18 @@
+title: Run Key Pointing To User-Writable Folder
+id: 6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e05
+status: experimental
+description: A Run/RunOnce value whose data points into AppData, Temp or Public.
+author: sigmaduck examples
+date: 2026-12-11
+logsource:
+  category: registry_set
+  product: windows
+detection:
+  selection_key:
+    TargetObject|contains:
+      - '\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\'
+      - '\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce\'
+  selection_path:
+    Details|re|i: '(\\AppData\\|\\Temp\\|\\Users\\Public\\)'
+  condition: selection_key and selection_path
+level: medium
