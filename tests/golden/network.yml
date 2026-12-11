@@ -1,0 +1,10 @@
+title: Golden - cidr, numbers, exists, base64offset
+logsource: {category: network_connection, product: windows}
+detection:
+  selection:
+    DestinationIp|cidr: ['172.16.0.0/12', 'fe80::/10', '1.2.3.0/30']
+    DestinationPort|gte: 1024
+    SourceHostname|exists: true
+  enc:
+    CommandLine|base64offset|contains: 'http://'
+  condition: selection or enc

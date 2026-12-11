@@ -1,0 +1,7 @@
+title: Golden - windows mapping (Sysmon 1 + Security 4688)
+logsource: {category: process_creation, product: windows}
+detection:
+  selection:
+    Image|endswith: '\certutil.exe'
+    CommandLine|contains: 'urlcache'
+  condition: selection

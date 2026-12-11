@@ -1,0 +1,17 @@
+title: Golden - quantifiers and parentheses
+logsource: {}
+detection:
+  sel_a:
+    EventID: 4688
+  sel_b:
+    - Image|re|i: '\\(rundll32|regsvr32)\.exe$'
+    - OriginalFileName: ['RUNDLL32.EXE', 'REGSVR32.EXE']
+  sel_c:
+    CommandLine|windash|contains: ' -s '
+  _helper:
+    Hidden: 'x'
+  filter_1:
+    User|endswith: '$'
+  filter_2:
+    IntegrityLevel|cased: 'System'
+  condition: (1 of sel_* and not 1 of filter_*) or 2 of sel_*
