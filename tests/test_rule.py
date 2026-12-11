@@ -27,7 +27,11 @@ def test_full_rule(tmp_path: Path) -> None:
 
 
 def test_search_identifier_shapes() -> None:
-    r = load_rule_text(BASE + "detection:\n  kw: [a, b]\n  maps:\n    - A: 1\n    - B: 2\n  mixed:\n    - kw1\n    - C: 3\n  single: abc\n  allkw:\n    '|all': [x, y]\n  condition: kw\n")
+    r = load_rule_text(
+        BASE
+        + "detection:\n  kw: [a, b]\n  maps:\n    - A: 1\n    - B: 2\n  mixed:\n    - kw1\n    - C: 3\n"
+        + "  single: abc\n  allkw:\n    '|all': [x, y]\n  condition: kw\n"
+    )
     d = r.detections
     assert d["kw"] == DetectionItem(None, (), ("a", "b"))
     assert d["maps"] == AnyOf((AllOf((DetectionItem("A", (), (1,)),)), AllOf((DetectionItem("B", (), (2,)),))))

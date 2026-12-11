@@ -1,0 +1,251 @@
+"""Run compiled rules over JSONL / JSON / Parquet files with DuckDB."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from .compiler import CompiledRule, Compiler, LogSourceNotMapped
+from .errors import SigmaDuckError, UnsupportedFeature
+from .mapping import IDENTITY, ColumnPath, FieldMapping
+from .rule import SigmaRule, load_rule
+from .sql import SQL, column_ref, literal, quote_ident
+
+PARQUET_EXT = (".parquet", ".parq", ".pq")
+JSON_EXT = (".jsonl", ".ndjson", ".json")
+
+
+def detect_format(path: str) -> str:
+    """``parquet`` or ``json`` from the file extension (globs allowed)."""
+    p = path.lower()
+    if p.endswith(PARQUET_EXT):
+        return "parquet"
+    if p.endswith(JSON_EXT) or p.endswith((".jsonl.gz", ".ndjson.gz", ".json.gz")):
+        return "json"
+    raise SigmaDuckError(f"cannot infer format of {path!r}; use .parquet, .jsonl, .ndjson or .json")
+
+
+class Dataset:
+    """A DuckDB view (default name ``events``) over one or more files / globs."""
+
+    def __init__(self, paths: Sequence[str], con: duckdb.DuckDBPyConnection | None = None, view: str = "events", fmt: str | None = None) -> None:
+        if not paths:
+            raise SigmaDuckError("no data paths given")
+        self.con = con if con is not None else duckdb.connect()
+        self.view = view
+        formats = {fmt or detect_format(p) for p in paths}
+        if len(formats) != 1:
+            raise SigmaDuckError("mixing Parquet and JSON inputs in one hunt is not supported")
+        self.format = formats.pop()
+        # Paths go through literal(): CREATE VIEW cannot take bound parameters.
+        plist = "[" + ", ".join(literal(p) for p in paths) + "]"
+        src = f"read_parquet({plist}, union_by_name = true)" if self.format == "parquet" else f"read_json({plist}, format = 'auto', union_by_name = true)"
+        try:
+            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS SELECT * FROM {src}")
+            desc = self.con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
+        except duckdb.Error as e:
+            raise SigmaDuckError(f"cannot read data {list(paths)}: {e}") from e
+        self._top: dict[str, tuple[str, str]] = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
+        self._cache: dict[ColumnPath, str | None] = {}
+
+    @classmethod
+    def from_relation(cls, con: duckdb.DuckDBPyConnection, view: str) -> Dataset:
+        """Wrap an existing table/view (used by tests and the Python API)."""
+        self = cls.__new__(cls)
+        self.con = con
+        self.view = view
+        self.format = "table"
+        desc = con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
+        self._top = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
+        self._cache = {}
+        return self
+
+    # -- Schema protocol -------------------------------------------------------------
+
+    @property
+    def columns(self) -> list[tuple[str, str]]:
+        return list(self._top.values())
+
+    def column_type(self, path: ColumnPath) -> str | None:
+        if len(path) == 1:
+            hit = self._top.get(path[0].lower())
+            return hit[1] if hit else None
+        if path not in self._cache:
+            if path[0].lower() not in self._top:
+                self._cache[path] = None
+            else:
+                try:
+                    r = self.con.execute(f"DESCRIBE SELECT {column_ref(path)} FROM {quote_ident(self.view)}").fetchall()
+                    self._cache[path] = str(r[0][1])
+                except duckdb.Error:
+                    self._cache[path] = None
+        return self._cache[path]
+
+    def string_columns(self) -> list[ColumnPath]:
+        return [(name,) for name, typ in self._top.values() if typ.upper() == "VARCHAR"]
+
+    def count(self) -> int:
+        row = self.con.execute(f"SELECT count(*) FROM {quote_ident(self.view)}").fetchone()
+        return int(row[0]) if row else 0
+
+
+# ---------------------------------------------------------------------------------
+
+
+@dataclass
+class RuleLoadFailure:
+    path: str
+    error: str
+    feature: str | None = None
+
+
+def iter_rule_files(paths: Iterable[str | Path]) -> Iterator[Path]:
+    for p in paths:
+        p = Path(p)
+        if p.is_dir():
+            yield from sorted(x for x in p.rglob("*") if x.suffix in (".yml", ".yaml") and x.is_file())
+        elif p.is_file():
+            yield p
+        else:
+            raise SigmaDuckError(f"rule path {str(p)!r} does not exist")
+
+
+def load_rules(paths: Iterable[str | Path]) -> tuple[list[SigmaRule], list[RuleLoadFailure]]:
+    rules: list[SigmaRule] = []
+    failures: list[RuleLoadFailure] = []
+    for f in iter_rule_files(paths):
+        try:
+            rules.append(load_rule(f))
+        except UnsupportedFeature as e:
+            failures.append(RuleLoadFailure(str(f), str(e), e.feature))
+        except SigmaDuckError as e:
+            failures.append(RuleLoadFailure(str(f), str(e)))
+    return rules, failures
+
+
+@dataclass
+class RuleStatus:
+    rule: SigmaRule
+    status: str  # "run" | "skipped" | "unsupported" | "error"
+    reason: str = ""
+    matches: int = 0
+    missing_columns: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Match:
+    rule: SigmaRule
+    event: dict[str, Any]
+
+
+@dataclass
+class HuntResult:
+    statuses: list[RuleStatus]
+    load_failures: list[RuleLoadFailure]
+    elapsed_s: float
+    queries: int
+
+    @property
+    def total_matches(self) -> int:
+        return sum(s.matches for s in self.statuses)
+
+    def by_status(self, status: str) -> list[RuleStatus]:
+        return [s for s in self.statuses if s.status == status]
+
+
+def compile_for_dataset(rules: Sequence[SigmaRule], dataset: Dataset, mapping: FieldMapping = IDENTITY) -> tuple[list[CompiledRule], list[RuleStatus]]:
+    """Compile every rule against the dataset's schema. Returns (runnable, statuses)."""
+    compiler = Compiler(mapping, schema=dataset)
+    runnable: list[CompiledRule] = []
+    statuses: list[RuleStatus] = []
+    for r in rules:
+        try:
+            c = compiler.compile(r)
+        except LogSourceNotMapped as e:
+            statuses.append(RuleStatus(r, "skipped", str(e)))
+            continue
+        except UnsupportedFeature as e:
+            statuses.append(RuleStatus(r, "unsupported", str(e)))
+            continue
+        except SigmaDuckError as e:
+            statuses.append(RuleStatus(r, "error", str(e)))
+            continue
+        missing = sorted(".".join(p) for p in c.missing_columns)
+        if c.always_false:
+            statuses.append(RuleStatus(r, "skipped", "cannot match: referenced columns absent from data", missing_columns=missing))
+            continue
+        runnable.append(c)
+        statuses.append(RuleStatus(r, "run", missing_columns=missing))
+    return runnable, statuses
+
+
+HIT_COLUMN = "__sigmaduck_rule_hits"
+
+
+def batch_query(compiled: Sequence[CompiledRule], view: str) -> SQL:
+    """One scan for many rules: the WHERE is the OR of all rules, and a list column
+    records which rules matched each returned row."""
+    hits = SQL.join(", ", (SQL("CASE WHEN ", c.where_flat(), f" THEN {i} END") for i, c in enumerate(compiled)))
+    where = SQL.join("\n   OR ", (SQL("(", c.where_flat(), ")") for c in compiled))
+    return SQL("SELECT [", hits, f"] AS {quote_ident(HIT_COLUMN)}, *\nFROM {quote_ident(view)}\nWHERE ", where)
+
+
+def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[str, Any]]:
+    cols = [d[0] for d in cur.description or []]
+    while True:
+        batch = cur.fetchmany(chunk)
+        if not batch:
+            return
+        for row in batch:
+            yield dict(zip(cols, row, strict=True))
+
+
+def hunt(
+    dataset: Dataset,
+    rules: Sequence[SigmaRule],
+    mapping: FieldMapping = IDENTITY,
+    on_match: Callable[[Match], None] | None = None,
+    mode: str = "batch",
+    batch_size: int = 250,
+    load_failures: Sequence[RuleLoadFailure] = (),
+) -> HuntResult:
+    """Run ``rules`` over ``dataset``. ``on_match`` is called once per (event, rule).
+
+    ``mode="batch"`` evaluates up to ``batch_size`` rules per table scan;
+    ``mode="per-rule"`` issues one query per rule (useful for comparison/benchmarks).
+    """
+    if mode not in ("batch", "per-rule"):
+        raise ValueError(f"unknown mode {mode!r}")
+    t0 = time.perf_counter()
+    compiled, statuses = compile_for_dataset(rules, dataset, mapping)
+    status_of = {id(s.rule): s for s in statuses}
+    queries = 0
+    if mode == "per-rule":
+        for c in compiled:
+            q = c.query(dataset.view)
+            cur = dataset.con.execute(q.text(), q.params())
+            queries += 1
+            st = status_of[id(c.rule)]
+            for ev in _rows(cur):
+                st.matches += 1
+                if on_match:
+                    on_match(Match(c.rule, ev))
+    else:
+        for start in range(0, len(compiled), max(1, batch_size)):
+            chunk = compiled[start : start + batch_size]
+            q = batch_query(chunk, dataset.view)
+            cur = dataset.con.execute(q.text(), q.params())
+            queries += 1
+            for ev in _rows(cur):
+                hit_ids = [h for h in ev.pop(HIT_COLUMN) if h is not None]
+                for h in hit_ids:
+                    rule = chunk[h].rule
+                    status_of[id(rule)].matches += 1
+                    if on_match:
+                        on_match(Match(rule, ev))
+    return HuntResult(statuses, list(load_failures), time.perf_counter() - t0, queries)
