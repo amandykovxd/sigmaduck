@@ -1,4 +1,4 @@
-"""Command-line interface: ``sigmaduck compile | hunt | mappings``."""
+"""Command-line interface: ``sigmaduck compile | hunt | coverage | mappings``."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Any, TextIO
 
 from . import __version__
 from .compiler import Compiler
+from .coverage import run_coverage
 from .engine import Dataset, Match, hunt, load_rules
 from .errors import SigmaDuckError
 from .mapping import IDENTITY, FieldMapping, builtin_mappings, load_mapping
@@ -107,6 +108,18 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+def cmd_coverage(ns: argparse.Namespace, out: TextIO) -> int:
+    report = run_coverage(ns.rules, _mapping(ns.mapping), execute=not ns.no_execute)
+    if ns.format == "json":
+        out.write(report.to_json() + "\n")
+    else:
+        out.write(report.to_text(top=ns.top, markdown=ns.format == "markdown") + "\n")
+    if ns.min_percent is not None and report.percent_ok < ns.min_percent:
+        print(f"coverage {report.percent_ok:.2f}% is below --min-percent {ns.min_percent}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_mappings(ns: argparse.Namespace, out: TextIO) -> int:
     for name in builtin_mappings():
         m = load_mapping(name)
@@ -141,6 +154,15 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--level", choices=["informational", "low", "medium", "high", "critical"], help="only run rules at or above this level")
     h.add_argument("--verbose", "-v", action="store_true", help="list skipped/unsupported rules on stderr")
     h.set_defaults(func=cmd_hunt)
+
+    v = sub.add_parser("coverage", help="report how many rules compile and execute, and why the rest do not")
+    v.add_argument("--rules", "-r", action="append", required=True, help="rule file or directory (repeatable)")
+    v.add_argument("--mapping", "-m", help="mapping YAML file or built-in name")
+    v.add_argument("--format", "-f", choices=["text", "markdown", "json"], default="text")
+    v.add_argument("--top", type=int, default=30, help="show this many failure reasons")
+    v.add_argument("--no-execute", action="store_true", help="only compile; do not execute the SQL in DuckDB")
+    v.add_argument("--min-percent", type=float, help="exit 1 if the OK percentage is below this")
+    v.set_defaults(func=cmd_coverage)
 
     m = sub.add_parser("mappings", help="list built-in mappings")
     m.set_defaults(func=cmd_mappings)

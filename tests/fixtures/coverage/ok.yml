@@ -1,0 +1,5 @@
+title: ok
+logsource: {}
+detection:
+  s: {a|contains: x}
+  condition: s

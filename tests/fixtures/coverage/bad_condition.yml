@@ -1,0 +1,5 @@
+title: bad
+logsource: {}
+detection:
+  s: {a: x}
+  condition: s and nothere

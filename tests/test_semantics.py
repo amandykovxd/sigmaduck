@@ -273,3 +273,8 @@ def test_json_typed_columns(match) -> None:
     rows = [{"id": 1, "v": 4688}, {"id": 2, "v": "4688"}, {"id": 3, "v": {"x": 1}}, {"id": 4, "v": "C:\\a\\b.exe"}]
     assert match("sel:\n  v: 4688\ncondition: sel", rows) == [1, 2]
     assert match("sel:\n  v|endswith: '\\b.exe'\ncondition: sel", rows) == [4]
+
+
+def test_keyword_regex(match) -> None:
+    assert match("keywords:\n  '|re': '\\bWHOAMI\\b'\ncondition: keywords", ROWS) == [2]
+    assert match("keywords:\n  '|re|i': '\\bwhoami\\b'\ncondition: keywords", ROWS) == [1, 2]

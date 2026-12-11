@@ -1,0 +1,5 @@
+title: agg
+logsource: {}
+detection:
+  s: {a: x}
+  condition: s | count() by b > 3
