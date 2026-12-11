@@ -1,0 +1,5 @@
+title: lookahead
+logsource: {}
+detection:
+  s: {a|re: "foo(?=bar)"}
+  condition: s

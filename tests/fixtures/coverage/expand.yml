@@ -1,0 +1,5 @@
+title: exp
+logsource: {}
+detection:
+  s: {a|expand: "%Admins%"}
+  condition: s

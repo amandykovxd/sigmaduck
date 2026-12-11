@@ -1,0 +1,2 @@
+title: corr
+correlation: {type: event_count, rules: [x]}

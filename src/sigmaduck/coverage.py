@@ -1,0 +1,144 @@
+"""Measure how much of a Sigma rule corpus compiles -- and actually runs -- in DuckDB.
+
+For each rule file the report records one outcome:
+
+* ``ok``          parsed, compiled, and the generated SQL executed in DuckDB against a
+                  one-row table containing every referenced column (this catches
+                  e.g. regexes that RE2 rejects)
+* ``unsupported`` valid Sigma, but uses a feature sigmaduck does not implement
+* ``invalid``     the rule (or a value in it) is not valid for sigmaduck's parser
+* ``sql-error``   compiled, but DuckDB rejected the SQL (a sigmaduck bug or an
+                  engine limitation such as an RE2-incompatible regex)
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import duckdb
+
+from .compiler import Compiler
+from .errors import SigmaDuckError, UnsupportedFeature
+from .mapping import IDENTITY, ColumnPath, FieldMapping
+from .rule import load_rule
+from .sql import quote_ident
+
+# Keyword (full-text) detections need to know which column(s) to search. Without
+# data there is no schema, so coverage compiles them against this placeholder column.
+COVERAGE_KEYWORD_COLUMN: ColumnPath = ("_raw",)
+
+
+@dataclass
+class RuleOutcome:
+    path: str
+    outcome: str
+    feature: str | None = None
+    detail: str = ""
+
+
+@dataclass
+class CoverageReport:
+    outcomes: list[RuleOutcome] = field(default_factory=list)
+
+    @property
+    def total(self) -> int:
+        return len(self.outcomes)
+
+    def count(self, outcome: str) -> int:
+        return sum(1 for o in self.outcomes if o.outcome == outcome)
+
+    @property
+    def percent_ok(self) -> float:
+        return 100.0 * self.count("ok") / self.total if self.total else 0.0
+
+    def features(self) -> Counter[str]:
+        return Counter(o.feature or o.outcome for o in self.outcomes if o.outcome != "ok")
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "total": self.total,
+                "ok": self.count("ok"),
+                "percent_ok": round(self.percent_ok, 2),
+                "by_outcome": {k: self.count(k) for k in ("ok", "unsupported", "invalid", "sql-error")},
+                "failures_by_feature": dict(self.features().most_common()),
+                "failures": [asdict(o) for o in self.outcomes if o.outcome != "ok"],
+            },
+            indent=2,
+        )
+
+    def to_text(self, top: int = 30, markdown: bool = False) -> str:
+        lines: list[str] = []
+        ok = self.count("ok")
+        if markdown:
+            lines.append(f"**{ok} / {self.total} rules ({self.percent_ok:.2f}%) compiled and executed in DuckDB.**\n")
+            lines.append("| outcome | rules |\n|---|---:|")
+            for k in ("ok", "unsupported", "invalid", "sql-error"):
+                lines.append(f"| {k} | {self.count(k)} |")
+            lines.append("\n| reason (not ok) | rules |\n|---|---:|")
+            for feat, n in self.features().most_common(top):
+                lines.append(f"| `{feat}` | {n} |")
+        else:
+            lines.append(f"{ok}/{self.total} rules OK ({self.percent_ok:.2f}%)")
+            for k in ("unsupported", "invalid", "sql-error"):
+                lines.append(f"  {k:12s} {self.count(k)}")
+            if self.features():
+                lines.append("reasons:")
+                for feat, n in self.features().most_common(top):
+                    lines.append(f"  {n:5d}  {feat}")
+        return "\n".join(lines)
+
+
+def _validate(con: duckdb.DuckDBPyConnection, compiled_sql: str, params: Sequence[object], columns: Iterable[ColumnPath]) -> None:
+    """Execute the query against a one-row table with every referenced column."""
+    names = sorted({p[0] for p in columns} | {COVERAGE_KEYWORD_COLUMN[0]})
+    cols = ", ".join(f"'x' AS {quote_ident(n)}" for n in names)
+    con.execute(f"CREATE OR REPLACE TEMP TABLE events AS SELECT {cols}")
+    con.execute(compiled_sql, list(params)).fetchall()
+
+
+def _first_rejected_regex(con: duckdb.DuckDBPyConnection, patterns: Iterable[str]) -> str | None:
+    """DuckDB uses RE2 (no lookaround, no backreferences); report the first pattern it rejects."""
+    for p in patterns:
+        try:
+            con.execute("SELECT regexp_matches('', ?)", [p]).fetchall()
+        except duckdb.Error as e:
+            return f"{p!r}: {str(e).splitlines()[0]}"
+    return None
+
+
+def run_coverage(paths: Iterable[str | Path], mapping: FieldMapping = IDENTITY, execute: bool = True) -> CoverageReport:
+    from .engine import iter_rule_files
+
+    report = CoverageReport()
+    compiler = Compiler(mapping, schema=None, keyword_fields=[COVERAGE_KEYWORD_COLUMN])
+    con = duckdb.connect()
+    for f in iter_rule_files(paths):
+        path = str(f)
+        try:
+            rule = load_rule(f)
+            compiled = compiler.compile(rule)
+        except UnsupportedFeature as e:
+            report.outcomes.append(RuleOutcome(path, "unsupported", e.feature, e.detail))
+            continue
+        except SigmaDuckError as e:
+            report.outcomes.append(RuleOutcome(path, "invalid", type(e).__name__, str(e)))
+            continue
+        if execute:
+            bad_re = _first_rejected_regex(con, compiled.regexes)
+            if bad_re is not None:
+                report.outcomes.append(RuleOutcome(path, "sql-error", "duckdb:regex-rejected-by-re2", bad_re))
+                continue
+            q = compiled.query("events")
+            try:
+                _validate(con, q.text(), q.params(), compiled.columns)
+            except duckdb.Error as e:
+                msg = str(e).splitlines()[0]
+                report.outcomes.append(RuleOutcome(path, "sql-error", "duckdb:" + type(e).__name__, msg))
+                continue
+        report.outcomes.append(RuleOutcome(path, "ok"))
+    return report
