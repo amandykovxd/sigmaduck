@@ -32,14 +32,7 @@ WHERE (
     AND coalesce(TRY_CAST("DestinationPort" AS DOUBLE) >= 1024, FALSE)
     AND "SourceHostname" IS NOT NULL
   )
-  OR coalesce(
-    (
-      "CommandLine" LIKE '%aHR0cDovL%' ESCAPE '\'
-      OR "CommandLine" LIKE '%h0dHA6Ly%' ESCAPE '\'
-      OR "CommandLine" LIKE '%odHRwOi8v%' ESCAPE '\'
-    ),
-    FALSE
-  )
+  OR coalesce(regexp_matches("CommandLine", '(?s)(?:aHR0cDovL|h0dHA6Ly|odHRwOi8v)'), FALSE)
 );
 -- placeholders:
 SELECT *
@@ -76,13 +69,6 @@ WHERE (
     AND coalesce(TRY_CAST("DestinationPort" AS DOUBLE) >= ?, FALSE)
     AND "SourceHostname" IS NOT NULL
   )
-  OR coalesce(
-    (
-      "CommandLine" LIKE ? ESCAPE '\'
-      OR "CommandLine" LIKE ? ESCAPE '\'
-      OR "CommandLine" LIKE ? ESCAPE '\'
-    ),
-    FALSE
-  )
+  OR coalesce(regexp_matches("CommandLine", ?), FALSE)
 );
--- params: ['172.16.', '172.17.', '172.18.', '172.19.', '172.20.', '172.21.', '172.22.', '172.23.', '172.24.', '172.25.', '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.', '^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$', 'fe80', 'febf', '1.2.3.0', '1.2.3.1', '1.2.3.2', '1.2.3.3', 1024, '%aHR0cDovL%', '%h0dHA6Ly%', '%odHRwOi8v%']
+-- params: ['172.16.', '172.17.', '172.18.', '172.19.', '172.20.', '172.21.', '172.22.', '172.23.', '172.24.', '172.25.', '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.', '^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}$', 'fe80', 'febf', '1.2.3.0', '1.2.3.1', '1.2.3.2', '1.2.3.3', 1024, '(?s)(?:aHR0cDovL|h0dHA6Ly|odHRwOi8v)']

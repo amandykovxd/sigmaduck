@@ -35,23 +35,24 @@ MatchFn = Callable[..., list[Any]]
 def match(tmp_path: Path) -> MatchFn:
     """match(detection_yaml, rows, mapping=IDENTITY, key="id") -> sorted ids of matching rows.
 
-    Runs the rule twice -- with bound parameters and with the inlined-literal SQL --
-    and asserts both give the same answer.
+    Runs the rule with bound parameters and with the inlined-literal SQL, each with
+    and without merging string matches into regular expressions, and asserts all four
+    give the same answer.
     """
 
     def run(detection: str, rows: Sequence[dict[str, Any]], mapping: FieldMapping = IDENTITY, key: str = "id", logsource: str = "{}") -> list[Any]:
         con = duckdb.connect()
         ds = table(con, rows, tmp_path)
         rule = load_rule_text(rule_yaml(detection, logsource))
-        compiled = Compiler(mapping, schema=ds).compile(rule)
-        q = compiled.query(ds.view)
-        cur = con.execute(q.text(), q.params())
-        cols = [d[0] for d in cur.description]
-        got = sorted(dict(zip(cols, r, strict=True))[key] for r in cur.fetchall())
-        cur2 = con.execute(q.inline())
-        cols2 = [d[0] for d in cur2.description]
-        got_inline = sorted(dict(zip(cols2, r, strict=True))[key] for r in cur2.fetchall())
-        assert got == got_inline, (q.text(), q.params(), q.inline())
-        return got
+        answers = []
+        for merge in (True, False):
+            q = Compiler(mapping, schema=ds, merge_regex=merge).compile(rule).query(ds.view)
+            for sql, params in ((q.text(), q.params()), (q.inline(), None)):
+                cur = con.execute(sql, params)
+                cols = [d[0] for d in cur.description]
+                answers.append(sorted(dict(zip(cols, r, strict=True))[key] for r in cur.fetchall()))
+            assert answers[-1] == answers[-2], (q.text(), q.params(), q.inline())
+        assert answers[0] == answers[2], f"regex merge changed the result: {answers[0]} != {answers[2]}"
+        return answers[0]
 
     return run

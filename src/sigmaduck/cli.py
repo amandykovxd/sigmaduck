@@ -150,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     h.add_argument("--output", "-o", help="write JSONL matches to this file instead of stdout")
     h.add_argument("--mode", choices=["batch", "per-rule"], default="batch", help="batch: many rules per table scan (default); per-rule: one query per rule")
-    h.add_argument("--batch-size", type=int, default=250, help="rules per scan in batch mode (default 250)")
+    h.add_argument("--batch-size", type=int, default=10, help="rules per scan in batch mode (default 10)")
     h.add_argument("--level", choices=["informational", "low", "medium", "high", "critical"], help="only run rules at or above this level")
     h.add_argument("--verbose", "-v", action="store_true", help="list skipped/unsupported rules on stderr")
     h.set_defaults(func=cmd_hunt)
