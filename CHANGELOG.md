@@ -18,7 +18,8 @@ All notable changes to this project are documented here. The format follows
 - CLI: `sigmaduck compile`, `hunt`, `coverage`, `mappings`.
 - Coverage and regression checks against a pinned SigmaHQ commit, in CI.
 - ORed string matches on one column are compiled to one RE2 alternation.
-- Benchmark script with a synthetic Parquet dataset.
+- Benchmark script with a synthetic Parquet dataset, and `batch_width.py` to measure
+  the cost of wide batches (#9).
 - `hunt` groups rules by log source and checks each source condition once per row
   before evaluating the rules (#8). Same matches; output is now ordered by log source.
   `--no-prefilter` keeps the old behaviour.
