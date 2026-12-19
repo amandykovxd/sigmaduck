@@ -53,14 +53,15 @@ def dataset(request: pytest.FixtureRequest, tmp_path: Path) -> Dataset:
 EXPECTED = {"cmd": [0, 3], "whoami": [0], "enc": [1], "eid1_not_cmd": [1, 2, 4]}
 
 
+@pytest.mark.parametrize("prefilter", [True, False])
 @pytest.mark.parametrize(("mode", "batch_size"), [("batch", 250), ("batch", 2), ("batch", 1), ("per-rule", 0)])
-def test_hunt_modes_agree(dataset: Dataset, mode: str, batch_size: int) -> None:
+def test_hunt_modes_agree(dataset: Dataset, mode: str, batch_size: int, prefilter: bool) -> None:
     got: dict[str, list[int]] = {}
 
     def on_match(m: Match) -> None:
         got.setdefault(m.rule.title, []).append(m.event["id"])
 
-    res = hunt(dataset, _rules(), mode=mode, batch_size=batch_size, on_match=on_match)
+    res = hunt(dataset, _rules(), mode=mode, batch_size=batch_size, on_match=on_match, prefilter=prefilter)
     assert {k: sorted(v) for k, v in got.items()} == EXPECTED
     assert res.total_matches == 7
     st = {s.rule.title: s for s in res.statuses}
@@ -75,6 +76,92 @@ def test_match_events_do_not_leak_internal_column(dataset: Dataset) -> None:
     hunt(dataset, _rules(), on_match=lambda m: events.append(m.event))
     assert events and all("__sigmaduck_rule_hits" not in e for e in events)
     assert set(events[0]) == {"id", "Image", "CommandLine", "EventID"}
+
+
+# --- log-source pre-filtering -------------------------------------------------------
+
+SRC_EVENTS = [
+    {"id": 0, "Channel": "A", "EventID": 1, "Image": "x.exe"},
+    {"id": 1, "Channel": "A", "EventID": 2, "Image": "x.exe"},
+    {"id": 2, "Channel": "B", "EventID": 1, "Image": "x.exe"},
+    {"id": 3, "Channel": "B", "EventID": 2, "Image": "y.exe"},
+    {"id": 4, "Channel": None, "EventID": 1, "Image": "x.exe"},
+    {"id": 5, "Channel": "A", "EventID": None, "Image": None},
+]
+
+# Two entries for one category whose conditions overlap (event 0 satisfies both), a
+# category of its own, and a catch-all without conditions.
+SRC_MAPPING = {
+    "name": "overlap",
+    "logsources": [
+        {"name": "by_channel", "category": "proc", "conditions": {"Channel": "A"}},
+        {"name": "by_eid", "category": "proc", "conditions": {"EventID": 1}},
+        {"name": "other", "category": "other", "conditions": {"Channel": "B", "EventID": [1, 2]}},
+        {"name": "any", "fallback": True},
+    ],
+}
+
+SRC_RULES = {
+    "proc_x": ("{category: proc}", "s:\n  Image: x.exe\ncondition: s"),
+    "proc_not_y": ("{category: proc}", "s:\n  Image: y.exe\ncondition: not s"),
+    "other_x": ("{category: other}", "s:\n  Image: x.exe\ncondition: s"),
+    "other_any": ("{category: other}", "s:\n  Image|exists: true\ncondition: s"),
+    "any_y": ("{product: whatever}", "s:\n  Image: y.exe\ncondition: s"),
+}
+
+
+def _src_matches(ds: Dataset, **kw: object) -> list[tuple[str, int]]:
+    from sigmaduck.mapping import parse_mapping
+
+    rules = [load_rule_text(rule_yaml(d, ls).replace("title: test", f"title: {n}")) for n, (ls, d) in SRC_RULES.items()]
+    got: list[tuple[str, int]] = []
+    hunt(ds, rules, parse_mapping(SRC_MAPPING), on_match=lambda m: got.append((m.rule.title, m.event["id"])), **kw)  # type: ignore[arg-type]
+    return sorted(got)
+
+
+def test_prefilter_matches_equal_unfiltered_and_per_rule(tmp_path: Path) -> None:
+    p = tmp_path / "e.jsonl"
+    p.write_text("".join(json.dumps(e) + "\n" for e in SRC_EVENTS), encoding="utf-8")
+    ds = Dataset([str(p)])
+    expected = _src_matches(ds, mode="per-rule")
+    # event 0 satisfies both proc sources but is reported once per rule
+    assert expected == [
+        ("any_y", 3),
+        ("other_any", 2),
+        ("other_any", 3),
+        ("other_x", 2),
+        ("proc_not_y", 0),
+        ("proc_not_y", 1),
+        ("proc_not_y", 2),
+        ("proc_not_y", 4),
+        ("proc_not_y", 5),
+        ("proc_x", 0),
+        ("proc_x", 1),
+        ("proc_x", 2),
+        ("proc_x", 4),
+    ]
+    for batch_size in (1, 2, 3, 100):
+        assert _src_matches(ds, batch_size=batch_size) == expected
+        assert _src_matches(ds, batch_size=batch_size, prefilter=False) == expected
+
+
+def test_prefilter_query_with_mixed_sources_in_one_chunk(tmp_path: Path) -> None:
+    from sigmaduck.engine import HIT_COLUMN, compile_for_dataset, prefilter_query, source_groups
+    from sigmaduck.mapping import parse_mapping
+
+    p = tmp_path / "e.jsonl"
+    p.write_text("".join(json.dumps(e) + "\n" for e in SRC_EVENTS), encoding="utf-8")
+    ds = Dataset([str(p)])
+    rules = [load_rule_text(rule_yaml(d, ls).replace("title: test", f"title: {n}")) for n, (ls, d) in SRC_RULES.items()]
+    compiled, _ = compile_for_dataset(rules, ds, parse_mapping(SRC_MAPPING))
+    assert [[c.rule.title for c in g] for g in source_groups(compiled)] == [["proc_x", "proc_not_y"], ["other_x", "other_any"], ["any_y"]]
+    # all rules in one query: several source conditions become boolean columns
+    q = prefilter_query(compiled, ds.view)
+    cur = ds.con.execute(q.text(), q.params())
+    cols = [d[0] for d in cur.description or []]
+    assert cols == [HIT_COLUMN, "id", "Channel", "EventID", "Image"]
+    got = sorted((compiled[h].rule.title, row[1]) for row in cur.fetchall() for h in row[0] if h is not None)
+    assert got == _src_matches(ds, mode="per-rule")
 
 
 def test_hunt_statuses_for_bad_rules(tmp_path: Path) -> None:

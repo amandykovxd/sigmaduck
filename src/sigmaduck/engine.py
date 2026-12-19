@@ -195,6 +195,60 @@ def batch_query(compiled: Sequence[CompiledRule], view: str) -> SQL:
     return SQL("SELECT [", hits, f"] AS {quote_ident(HIT_COLUMN)}, *\nFROM {quote_ident(view)}\nWHERE ", where)
 
 
+SOURCE_FLAG = "__sigmaduck_source_{}"
+
+
+def source_groups(compiled: Sequence[CompiledRule]) -> list[list[CompiledRule]]:
+    """Group rules that share the same log-source conditions (for example every
+    process_creation rule), keeping the original rule order inside each group."""
+    groups: dict[tuple[SQL, ...], list[CompiledRule]] = {}
+    for c in compiled:
+        groups.setdefault(tuple(p.condition_sql() for p in c.parts), []).append(c)
+    return list(groups.values())
+
+
+def prefilter_query(compiled: Sequence[CompiledRule], view: str) -> SQL:
+    """Like :func:`batch_query`, but each log-source condition is evaluated once per
+    row instead of once per rule.
+
+    Rows are first filtered by the OR of the chunk's source conditions (DuckDB can
+    push that into the scan), and rules then only evaluate their own detection logic.
+    With one source condition (the usual case, a chunk from :func:`source_groups`) the
+    rules use their bodies directly. With several, each condition becomes a boolean
+    column and a rule matches where ``(source_i AND body_i) OR ...``, which is
+    exactly the rule's compiled expression, so a row is never counted twice.
+    """
+    conds: list[SQL] = []
+    for c in compiled:
+        for p in c.parts:
+            cs = p.condition_sql()
+            if cs not in conds:
+                conds.append(cs)
+    single = len(conds) == 1
+
+    def rule_expr(c: CompiledRule) -> SQL:
+        if single:
+            return SQL.join(" OR ", (SQL("(", p.body_sql(), ")") for p in c.parts))
+        return SQL.join(" OR ", (SQL(f"({quote_ident(SOURCE_FLAG.format(conds.index(p.condition_sql())))} AND ", p.body_sql(), ")") for p in c.parts))
+
+    hits = SQL.join(", ", (SQL("CASE WHEN ", rule_expr(c), f" THEN {i} END") for i, c in enumerate(compiled)))
+    where = SQL.join("\n   OR ", (SQL("(", rule_expr(c), ")") for c in compiled))
+    select = SQL("SELECT [", hits, f"] AS {quote_ident(HIT_COLUMN)}, *")
+    if single:
+        return SQL(select, f"\nFROM {quote_ident(view)}\nWHERE ", conds[0], " AND (", where, ")")
+    flag_names = [quote_ident(SOURCE_FLAG.format(j)) for j in range(len(conds))]
+    flags = SQL.join(", ", (SQL(cs, f" AS {name}") for cs, name in zip(conds, flag_names, strict=True)))
+    return SQL(
+        select,
+        f" EXCLUDE ({', '.join(flag_names)})\nFROM (SELECT *, ",
+        flags,
+        f" FROM {quote_ident(view)} WHERE ",
+        SQL.join(" OR ", conds),
+        ")\nWHERE ",
+        where,
+    )
+
+
 def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[str, Any]]:
     cols = [d[0] for d in cur.description or []]
     while True:
@@ -213,11 +267,17 @@ def hunt(
     mode: str = "batch",
     batch_size: int = 10,
     load_failures: Sequence[RuleLoadFailure] = (),
+    prefilter: bool = True,
 ) -> HuntResult:
     """Run ``rules`` over ``dataset``. ``on_match`` is called once per (event, rule).
 
     ``mode="batch"`` evaluates up to ``batch_size`` rules per table scan;
     ``mode="per-rule"`` issues one query per rule (useful for comparison/benchmarks).
+
+    With ``prefilter`` (batch mode only), rules are grouped by log source and each
+    scan checks the source condition once per row before evaluating the rules' own
+    logic. Matches are the same as without it; only their order differs (grouped by
+    log source instead of by rule order).
     """
     if mode not in ("batch", "per-rule"):
         raise ValueError(f"unknown mode {mode!r}")
@@ -236,9 +296,11 @@ def hunt(
                 if on_match:
                     on_match(Match(c.rule, ev))
     else:
-        for start in range(0, len(compiled), max(1, batch_size)):
-            chunk = compiled[start : start + batch_size]
-            q = batch_query(chunk, dataset.view)
+        size = max(1, batch_size)
+        groups = source_groups(compiled) if prefilter else [list(compiled)]
+        chunks = [g[i : i + size] for g in groups for i in range(0, len(g), size)]
+        for chunk in chunks:
+            q = prefilter_query(chunk, dataset.view) if prefilter else batch_query(chunk, dataset.view)
             cur = dataset.con.execute(q.text(), q.params())
             queries += 1
             for ev in _rows(cur):

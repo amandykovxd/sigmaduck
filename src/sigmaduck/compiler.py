@@ -222,10 +222,28 @@ _ENCODINGS = ("utf16le", "wide", "utf16be", "utf16")
 _PLACEHOLDER_RE = re.compile(r"(?<!\\)%(\w+)%")
 
 
+@dataclass(frozen=True)
+class SourcePart:
+    """One log-source branch of a compiled rule: the rule matches an event when, for
+    some part, both ``condition`` (the mapping's log-source condition) and ``body``
+    (the rule's own detection logic, with that source's field names) are true."""
+
+    source: str
+    condition: _Expr
+    body: _Expr
+
+    def condition_sql(self) -> SQL:
+        return _render_flat(_coalesce(self.condition))
+
+    def body_sql(self) -> SQL:
+        return _render_flat(self.body)
+
+
 @dataclass
 class CompiledRule:
     rule: SigmaRule
     expr: _Expr
+    parts: list[SourcePart] = field(default_factory=list)
     columns: set[ColumnPath] = field(default_factory=set)
     missing_columns: set[ColumnPath] = field(default_factory=set)
     sources: list[str] = field(default_factory=list)
@@ -277,9 +295,10 @@ class Compiler:
         for src in sources:
             ctx = _Ctx(self, src, out)
             body = _or(ctx.condition(c, rule) for c in conds)
-            if src.conditions is not None:
-                body = _and([ctx.search(src.conditions), body])
-            per_source.append(body)
+            cond = _TRUE if src.conditions is None else ctx.search(src.conditions)
+            if _and([cond, body]) != _FALSE:
+                out.parts.append(SourcePart(src.name, cond, body))
+            per_source.append(_and([cond, body]))
             out.sources.append(src.name)
         out.expr = _or(per_source)
         return out

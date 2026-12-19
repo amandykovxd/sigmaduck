@@ -131,3 +131,30 @@ def test_builtin_mappings_load() -> None:
         m = load_mapping(n)
         assert m.sources
     assert IDENTITY.sources_for(LogSource(product="anything")) != []
+
+
+def test_compiled_rule_keeps_one_part_per_log_source() -> None:
+    from sigmaduck.compiler import _and, _or
+
+    rule = load_rule_text(rule_yaml(DET, "{category: process_creation, product: windows}"))
+    c = Compiler(load_mapping("windows")).compile(rule)
+    assert [p.source for p in c.parts] == ["sysmon_process_creation", "security_4688_process_creation"]
+    # The whole rule is exactly "some source condition holds and that source's body matches".
+    assert c.expr == _or(_and([p.condition, p.body]) for p in c.parts)
+    assert "Channel" in c.parts[0].condition_sql().inline()
+    assert "Channel" not in c.parts[0].body_sql().inline()
+    assert "NewProcessName" in c.parts[1].body_sql().inline()
+
+
+def test_compiled_rule_drops_parts_that_cannot_match() -> None:
+    class Schema:
+        def column_type(self, path: tuple[str, ...]) -> str | None:
+            return None if path == ("NewProcessName",) else "VARCHAR"
+
+        def string_columns(self) -> list[tuple[str, ...]]:
+            return []
+
+    rule = load_rule_text(rule_yaml(DET, "{category: process_creation, product: windows}"))
+    c = Compiler(load_mapping("windows"), schema=Schema()).compile(rule)
+    assert [p.source for p in c.parts] == ["sysmon_process_creation"]
+    assert c.sources == ["sysmon_process_creation", "security_4688_process_creation"]
