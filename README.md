@@ -246,11 +246,44 @@ How to read these numbers:
 - Merging value lists into one RE2 regex was the largest single gain: on 1 M events the
   same full run took 326 s with separate `ILIKE`s and 88 s with merged regexes (250
   rules per scan in both cases; both runs found the same 512,802 matches).
-- Putting many rules in one scan did **not** help, because evaluation, not I/O, is the
-  bottleneck. On 1 M events, 10 rules per scan took 32.7 s and one query per rule took
-  38.6 s, and wider batches got steadily slower (250 per scan: 88 s). The default is
-  now 10. See issue #9.
+- Putting many rules in one scan did **not** help much, because evaluation, not I/O, is
+  the bottleneck. On 1 M events (before pre-filtering), 10 rules per scan took 32.7 s,
+  one query per rule took 38.6 s, and wider batches got steadily slower (250 per scan:
+  88 s). The default is 10. Why wider batches lose is explained below.
 - No other engine was benchmarked for comparison.
+
+### Why wide batches are slower (issue #9)
+
+Each batch query has two parts: a `WHERE` that is the OR of the batch's rules, and a hit
+list with one `CASE WHEN <rule> THEN i END` per rule, which records which rules matched a
+row. The `WHERE` gets cheaper per rule as batches get wider (fewer scans
+of the data). The hit list does not: DuckDB evaluates every rule of
+the batch again on every row that passed the `WHERE`. So its cost is about
+*rules per scan × rows that match at least one rule in the scan*. A few broad rules that
+match many rows make every other rule in their batch run on those rows too, and the
+wider the batch, the more rules that is.
+
+`benchmarks/batch_width.py` measures this without fetching rows into Python: it runs all
+runnable rules in pre-filtered batches, once counting only the rows that pass the `WHERE`
+(DuckDB then drops the unused hit list), and once also summing the hit lists. Run with
+`python benchmarks/batch_width.py --events 1000000 --rules .sigmahq/rules/windows --repeat 2`
+on the machine above (1 M synthetic events, 1,432 rules in 35 log-source groups, best of
+2, other work running at load 7–8). CPU is the process's user + system time.
+
+| rules per scan | scans | rows passing a scan (summed) | `CASE WHEN` evaluations | filter only: wall / CPU | filter + hit list: wall / CPU |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1,432 | 512,802 | 0.5 M | 26.1 s / 177 s | 29.5 s / 203 s |
+| 10 | 167 | 469,138 | 4.6 M | 15.4 s / 108 s | 15.9 s / 112 s |
+| 100 | 47 | 443,394 | 40.6 M | 13.2 s / 94 s | 15.3 s / 108 s |
+| 1,000 | 35 | 367,822 | 210.3 M | 11.9 s / 86 s | 18.9 s / 137 s |
+
+All four found the same 512,802 hits. The filter alone keeps getting faster up to 1,000
+rules per scan, but the hit list grows from 4.6 M to 210 M rule evaluations and eats the
+gain. (The CPU use was not low in these runs; the earlier observation of low CPU with
+wide batches did not reproduce.) Between 10 and 100 rules per scan the total is roughly
+flat on this data, so the default stays at 10. Data with fewer broad matches would
+favour wider batches; `--batch-size` lets you try.
+
 
 ## Matching semantics
 
