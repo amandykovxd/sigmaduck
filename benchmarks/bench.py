@@ -6,7 +6,8 @@
    from small vocabularies of realistic values, plus a small share of suspicious
    command lines), written to benchmarks/data/events_<N>.parquet (zstd).
 2. Compiles the rules against the file's schema with the built-in windows mapping.
-3. Times `hunt` in batch mode (many rules per scan) over all runnable rules, and
+3. Times `hunt` in batch mode (many rules per scan) over all runnable rules, with
+   and without pre-filtering by log source (runs alternate; best of --repeat), and
    batch vs per-rule mode over a fixed subset.
 
 Numbers depend heavily on hardware, thread count and data shape; the script prints
@@ -154,10 +155,20 @@ def main() -> None:
         return min(times), matches
 
     n = ns.events
-    el, m = best(lambda: hunt(ds, runnable, mapping, mode="batch", batch_size=ns.batch_size), ns.repeat)
-    print(
-        f"| batch, all runnable rules | {len(runnable)} | {el:.2f} s | {len(runnable) / el:,.0f} rules/s | {len(runnable) * n / el / 1e6:,.1f} M rule-event evaluations/s | {m:,} matches |"
-    )
+    times: dict[bool, list[float]] = {True: [], False: []}
+    found: dict[bool, int] = {}
+    for _ in range(ns.repeat):
+        for prefilter in (False, True):
+            res = hunt(ds, runnable, mapping, mode="batch", batch_size=ns.batch_size, prefilter=prefilter)
+            times[prefilter].append(res.elapsed_s)
+            found[prefilter] = res.total_matches
+    for prefilter in (False, True):
+        el, m = min(times[prefilter]), found[prefilter]
+        label = "pre-filtered by log source" if prefilter else "no pre-filter"
+        print(
+            f"| batch, all runnable rules, {label} | {len(runnable)} | {el:.2f} s | {len(runnable) / el:,.1f} rules/s | {len(runnable) * n / el / 1e6:,.1f} M rule-event evaluations/s | {m:,} matches |"
+        )
+    assert found[True] == found[False], "pre-filtered and unfiltered batch mode disagree"
 
     subset = runnable[: ns.subset]
     el_b, m_b = best(lambda: hunt(ds, subset, mapping, mode="batch", batch_size=ns.batch_size), ns.repeat)
