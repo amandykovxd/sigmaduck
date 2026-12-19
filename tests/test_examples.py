@@ -26,8 +26,9 @@ def test_example_hunt() -> None:
     def on_match(m: Match) -> None:
         got.setdefault(m.rule.title, []).append(m.event["RecordId"])
 
-    for mode in ("batch", "per-rule"):
+    for mode, prefilter in (("batch", True), ("batch", False), ("per-rule", False)):
         got.clear()
-        res = hunt(Dataset([str(EXAMPLES / "data" / "events.jsonl")]), rules, load_mapping("windows"), on_match=on_match, mode=mode)
+        ds = Dataset([str(EXAMPLES / "data" / "events.jsonl")])
+        res = hunt(ds, rules, load_mapping("windows"), on_match=on_match, mode=mode, prefilter=prefilter)
         assert {k: sorted(v) for k, v in got.items()} == EXPECTED
         assert all(s.status == "run" for s in res.statuses)

@@ -80,7 +80,7 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
         counts[m.rule.display_id] = counts.get(m.rule.display_id, 0) + 1
 
     try:
-        res = hunt(dataset, rules, mapping, on_match=on_match, mode=ns.mode, batch_size=ns.batch_size, load_failures=failures)
+        res = hunt(dataset, rules, mapping, on_match=on_match, mode=ns.mode, batch_size=ns.batch_size, load_failures=failures, prefilter=not ns.no_prefilter)
     finally:
         if ns.output:
             sink.close()
@@ -151,6 +151,11 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--output", "-o", help="write JSONL matches to this file instead of stdout")
     h.add_argument("--mode", choices=["batch", "per-rule"], default="batch", help="batch: many rules per table scan (default); per-rule: one query per rule")
     h.add_argument("--batch-size", type=int, default=10, help="rules per scan in batch mode (default 10)")
+    h.add_argument(
+        "--no-prefilter",
+        action="store_true",
+        help="batch mode: mix log sources in one scan and check each rule's log-source condition separately (slower; for comparison)",
+    )
     h.add_argument("--level", choices=["informational", "low", "medium", "high", "critical"], help="only run rules at or above this level")
     h.add_argument("--verbose", "-v", action="store_true", help="list skipped/unsupported rules on stderr")
     h.set_defaults(func=cmd_hunt)

@@ -62,6 +62,16 @@ def test_hunt_jsonl(capsys: pytest.CaptureFixture[str]) -> None:
     lines = [json.loads(line) for line in out.splitlines()]
     assert len(lines) == 9
     assert {"rule", "event"} == set(lines[0])
+    # one scan per log source: process_creation, network_connection, registry_set
+    assert "6 rules run in 3 queries, 9 matches" in capsys.readouterr().err
+
+
+def test_hunt_no_prefilter_same_matches(capsys: pytest.CaptureFixture[str]) -> None:
+    rc, out = run("hunt", "-r", str(RULES), "-d", str(DATA), "-m", "windows")
+    assert rc == 0
+    rc, out_np = run("hunt", "-r", str(RULES), "-d", str(DATA), "-m", "windows", "--no-prefilter")
+    assert rc == 0
+    assert sorted(out.splitlines()) == sorted(out_np.splitlines())
     assert "6 rules run in 1 queries, 9 matches" in capsys.readouterr().err
 
 
