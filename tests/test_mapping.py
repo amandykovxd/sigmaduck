@@ -105,11 +105,21 @@ def test_unmapped_fields_error_mode() -> None:
         {"fields": {"a": []}},
         {"keyword_fields": "Message"},
         {"placeholders": ["x"]},
+        {"timestamp": 1},
+        {"timestamp": []},
+        {"logsources": [{"timestamp": "ts"}]},
     ],
 )
 def test_invalid_mappings(doc: object) -> None:
     with pytest.raises(MappingError):
         parse_mapping(doc)
+
+
+def test_timestamp_column() -> None:
+    assert parse_mapping({}).timestamp is None
+    assert parse_mapping({"timestamp": "@timestamp"}).timestamp == ("@timestamp",)
+    assert parse_mapping({"timestamp": ["event", "created"]}).timestamp == ("event", "created")
+    assert load_mapping("windows").timestamp == ("TimeCreated",)
 
 
 def test_load_mapping_from_file_and_errors(tmp_path: Path) -> None:

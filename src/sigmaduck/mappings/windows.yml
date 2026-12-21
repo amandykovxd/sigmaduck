@@ -4,6 +4,9 @@
 # flattening `evtx_dump -o jsonl` output, or from Winlogbeat after renaming
 # winlog.event_data.* / winlog.channel / winlog.event_id.
 #
+# * Aggregations with a timeframe use TimeCreated (System/TimeCreated/@SystemTime,
+#   Winlogbeat's @timestamp) as the event time. Text without a zone counts as UTC.
+#   Another column: `sigmaduck hunt --timestamp <column>`.
 # * Sysmon categories are selected by Channel + EventID.
 # * process_creation additionally matches Security 4688, with Image and ParentImage
 #   renamed. Other Sysmon-only fields (User, IntegrityLevel, ProcessId, hashes...)
@@ -17,6 +20,7 @@ name: windows
 description: Windows event logs (Sysmon categories, Security 4688, channels by service) with flat columns
 unmapped_fields: passthrough
 unmatched_logsource: skip
+timestamp: TimeCreated
 logsources:
   - name: sysmon_process_creation
     product: windows
