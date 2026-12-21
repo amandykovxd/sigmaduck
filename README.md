@@ -422,6 +422,10 @@ more built-in mappings (ECS, flat Winlogbeat, auditd),
 correlation rules (which would also cover `near`), Parquet output for matches, and a
 differential test against pySigma.
 
+## Further reading
+
+- [Compiling 99.3% of SigmaHQ to DuckDB SQL](docs/blog/2026-12-21-compiling-sigmahq-to-duckdb-sql.md): how rules map to SQL, the regression samples, the pre-filter and batch-width measurements, and aggregation windows.
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: `pip install -e ".[dev]"`, then
