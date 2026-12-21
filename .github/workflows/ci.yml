@@ -64,6 +64,8 @@ jobs:
         run: |
           sigmaduck coverage -r .sigmahq/rules -r .sigmahq/rules-emerging-threats -r .sigmahq/rules-threat-hunting \
             -r .sigmahq/rules-compliance -r .sigmahq/rules-placeholder -f markdown | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Coverage of unsupported/ (not counted above)
+        run: sigmaduck coverage -r .sigmahq/unsupported -f markdown | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Regression samples
         run: python scripts/sigmahq_regression.py .sigmahq | tee -a "$GITHUB_STEP_SUMMARY"
       - run: pytest -m sigmahq -v
