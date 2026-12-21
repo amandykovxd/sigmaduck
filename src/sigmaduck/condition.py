@@ -9,8 +9,10 @@ Grammar (precedence from loosest to tightest, as in the Sigma spec)::
     primary   := "(" expr ")" | quantifier | IDENT
     quantifier:= (INT | "all" | "any") "of" (PATTERN | "them")
 
-Keywords are matched case-insensitively. A ``|`` (legacy aggregation such as
-``| count() by x > 5``) is rejected as unsupported.
+Keywords are matched case-insensitively. A condition may end with a legacy
+aggregation after a pipe (``selection | count(field) by group > 5``); use
+:func:`parse_rule_condition` for full conditions, :func:`parse_condition` only parses
+the search expression before the pipe.
 """
 
 from __future__ import annotations
@@ -214,5 +216,75 @@ def resolve_pattern(pattern: str, identifiers: Collection[str]) -> list[str]:
 
 
 def parse_condition(text: str, identifiers: Sequence[str]) -> CondNode:
-    """Parse ``text`` and validate identifier references against ``identifiers``."""
+    """Parse a search expression and validate identifier references against
+    ``identifiers``. A pipe (aggregation) raises :class:`UnsupportedFeature`; see
+    :func:`parse_rule_condition`."""
     return _Parser(text, identifiers).parse()
+
+
+# ---------------------------------------------------------------------------------
+# Legacy aggregations: ``search | agg-function(agg-field) [by group-field] op value``
+
+
+@dataclass(frozen=True)
+class Aggregation:
+    """The part after the pipe in ``selection | count(field) by group > 10``.
+
+    ``function`` is ``count``, ``min``, ``max``, ``avg`` or ``sum``. ``field`` is None
+    only for ``count()``, which counts events; ``count(field)`` counts the distinct
+    values of the field (Sigma spec). ``op`` is an SQL comparison operator (``==`` is
+    stored as ``=``); ``text`` is the expression as written, for display.
+    """
+
+    function: str
+    field: str | None
+    group_by: str | None
+    op: str
+    value: int | float
+    text: str
+
+
+@dataclass(frozen=True)
+class RuleCondition:
+    """A parsed ``condition``: the search expression and an optional aggregation."""
+
+    search: CondNode
+    aggregation: Aggregation | None = None
+
+
+_AGG_FUNCTIONS = frozenset({"count", "min", "max", "avg", "sum"})
+_FIELD = r"[^\s()|<>=!,*]+"
+_AGG_RE = re.compile(
+    rf"^(?P<func>\w+)\s*\(\s*(?P<field>{_FIELD})?\s*\)"
+    rf"(?:\s*\bby\s+(?P<group>{_FIELD}))?"
+    r"\s*(?P<op>>=|<=|==|=|>|<)\s*(?P<value>\d+(?:\.\d+)?)$",
+    re.IGNORECASE,
+)
+_AGG_OPS = {">": ">", ">=": ">=", "<": "<", "<=": "<=", "=": "=", "==": "="}
+
+
+def parse_aggregation(text: str) -> Aggregation:
+    """Parse an aggregation expression (the text after the pipe)."""
+    expr = " ".join(text.split())
+    if re.match(r"near\b", expr, re.IGNORECASE):
+        raise UnsupportedFeature("aggregation:near", expr)
+    m = _AGG_RE.match(expr)
+    if m is None:
+        raise ConditionSyntaxError(f"invalid aggregation expression {expr!r}")
+    func = m.group("func").lower()
+    if func not in _AGG_FUNCTIONS:
+        raise ConditionSyntaxError(f"unknown aggregation function {m.group('func')!r} in {expr!r}")
+    field = m.group("field")
+    if field is None and func != "count":
+        raise ConditionSyntaxError(f"{func}() needs a field name in {expr!r}")
+    raw = m.group("value")
+    value: int | float = float(raw) if "." in raw else int(raw)
+    return Aggregation(func, field, m.group("group"), _AGG_OPS[m.group("op")], value, expr)
+
+
+def parse_rule_condition(text: str, identifiers: Sequence[str]) -> RuleCondition:
+    """Parse a full ``condition``: a search expression, optionally followed by ``|``
+    and an aggregation. ``near`` aggregations raise :class:`UnsupportedFeature`."""
+    search, pipe, agg = text.partition("|")
+    node = parse_condition(search, identifiers)
+    return RuleCondition(node, parse_aggregation(agg) if pipe else None)

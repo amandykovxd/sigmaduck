@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from sigmaduck.condition import And, Ident, Not, OfPattern, Or, parse_condition, resolve_pattern
+from sigmaduck.condition import Aggregation, And, Ident, Not, OfPattern, Or, RuleCondition, parse_condition, parse_rule_condition, resolve_pattern
 from sigmaduck.errors import ConditionSyntaxError, UnsupportedFeature
 
 IDS = ["sel", "sel_a", "sel_b", "filter", "filter_x", "_hidden", "kw"]
@@ -69,7 +69,81 @@ def test_syntax_errors(bad: str) -> None:
         p(bad)
 
 
-def test_aggregation_is_unsupported() -> None:
+def test_search_expression_parser_rejects_a_pipe() -> None:
     with pytest.raises(UnsupportedFeature) as e:
         p("sel | count() by host > 5")
     assert e.value.feature == "aggregation"
+
+
+def agg(text: str) -> Aggregation | None:
+    return parse_rule_condition(text, IDS).aggregation
+
+
+def test_rule_condition_without_aggregation() -> None:
+    assert parse_rule_condition("sel and not filter", IDS) == RuleCondition(And((Ident("sel"), Not(Ident("filter")))))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("sel | count() > 5", ("count", None, None, ">", 5)),
+        ("sel | count() by host > 50", ("count", None, "host", ">", 50)),
+        ("sel | count(TargetUserName) by IpAddress > 10", ("count", "TargetUserName", "IpAddress", ">", 10)),
+        ("sel | count(dst_port) by src_ip >= 10", ("count", "dst_port", "src_ip", ">=", 10)),
+        ("sel | count() by TaskName < 5", ("count", None, "TaskName", "<", 5)),
+        ("sel | count() by x <= 5", ("count", None, "x", "<=", 5)),
+        ("sel | count() by x == 1", ("count", None, "x", "=", 1)),
+        ("sel | count() by x = 1", ("count", None, "x", "=", 1)),
+        ("sel | sum(question_length) by src_ip > 300000", ("sum", "question_length", "src_ip", ">", 300000)),
+        ("sel | min(a) < 1", ("min", "a", None, "<", 1)),
+        ("sel | max(a.b-c) by d.e > 2", ("max", "a.b-c", "d.e", ">", 2)),
+        ("sel | avg(bytes) by host > 1.5", ("avg", "bytes", "host", ">", 1.5)),
+        ("sel|count()>5", ("count", None, None, ">", 5)),
+        ("sel | count( f )by g>5", ("count", "f", "g", ">", 5)),
+        ("sel | COUNT(Field) BY Group > 3", ("count", "Field", "Group", ">", 3)),
+    ],
+)
+def test_aggregation_expressions(text: str, expected: tuple[object, ...]) -> None:
+    a = agg(text)
+    assert a is not None
+    assert (a.function, a.field, a.group_by, a.op, a.value) == expected
+    assert type(a.value) is type(expected[4])
+
+
+def test_aggregation_keeps_search_expression_and_text() -> None:
+    rc = parse_rule_condition("sel and not 1 of filter* | count(  x )  by  y  >  3", IDS)
+    assert rc.search == And((Ident("sel"), Not(OfPattern(1, "filter*", ("filter", "filter_x")))))
+    assert rc.aggregation is not None and rc.aggregation.text == "count( x ) by y > 3"
+
+
+def test_near_is_unsupported() -> None:
+    for text in ("sel | near kw", "sel | NEAR kw and not filter"):
+        with pytest.raises(UnsupportedFeature) as e:
+            agg(text)
+        assert e.value.feature == "aggregation:near"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "sel | count()",
+        "sel | count() by > 5",
+        "sel | count() by a b > 5",
+        "sel | count() > x",
+        "sel | count() > -1",
+        "sel | count() != 5",
+        "sel | count(*) > 5",
+        "sel | count(a, b) > 5",
+        "sel | count() by a, b > 5",
+        "sel | sum() > 5",
+        "sel | avg() by a > 5",
+        "sel | median(a) > 5",
+        "sel | count() > 5 | count() > 6",
+        "sel | ",
+        "| count() > 5",
+        "nope | count() > 5",
+    ],
+)
+def test_invalid_aggregations(bad: str) -> None:
+    with pytest.raises(ConditionSyntaxError):
+        agg(bad)
