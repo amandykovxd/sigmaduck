@@ -144,6 +144,23 @@ class Match:
 
 
 @dataclass
+class AggregateMatch:
+    """A group (and time window) for which an aggregation rule's condition holds.
+
+    ``group`` maps the Sigma group-by field to its value (empty without ``by``);
+    ``value`` is the aggregate compared in the condition; ``window_start`` and
+    ``window_end`` (UTC, end exclusive) are None when the rule has no timeframe."""
+
+    rule: SigmaRule
+    condition: str
+    group: dict[str, Any]
+    value: Any
+    event_count: int
+    window_start: Any = None
+    window_end: Any = None
+
+
+@dataclass
 class HuntResult:
     statuses: list[RuleStatus]
     load_failures: list[RuleLoadFailure]
@@ -249,6 +266,16 @@ def prefilter_query(compiled: Sequence[CompiledRule], view: str) -> SQL:
     )
 
 
+def aggregate_query(c: CompiledRule, view: str, prefilter: bool = True) -> SQL:
+    """The query for an aggregation rule. With ``prefilter``, the matching events are
+    selected like a one-rule :func:`prefilter_query` (log-source condition first, then
+    the rule body) before they are grouped."""
+    if not prefilter:
+        return c.aggregate_query(view)
+    rows = SQL(f"SELECT * EXCLUDE ({quote_ident(HIT_COLUMN)})\nFROM (", prefilter_query([c], view), ")")
+    return c.aggregate_query(view, rows=rows)
+
+
 def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[str, Any]]:
     cols = [d[0] for d in cur.description or []]
     while True:
@@ -268,11 +295,15 @@ def hunt(
     batch_size: int = 10,
     load_failures: Sequence[RuleLoadFailure] = (),
     prefilter: bool = True,
+    on_aggregate: Callable[[AggregateMatch], None] | None = None,
 ) -> HuntResult:
-    """Run ``rules`` over ``dataset``. ``on_match`` is called once per (event, rule).
+    """Run ``rules`` over ``dataset``. ``on_match`` is called once per (event, rule);
+    ``on_aggregate`` once per group (and time window) reported by an aggregation rule
+    (``| count() by ...``). A rule's ``matches`` count is events or groups, respectively.
 
     ``mode="batch"`` evaluates up to ``batch_size`` rules per table scan;
     ``mode="per-rule"`` issues one query per rule (useful for comparison/benchmarks).
+    Aggregation rules always run as one query each, after the other rules.
 
     With ``prefilter`` (batch mode only), rules are grouped by log source and each
     scan checks the source condition once per row before evaluating the rules' own
@@ -282,8 +313,9 @@ def hunt(
     if mode not in ("batch", "per-rule"):
         raise ValueError(f"unknown mode {mode!r}")
     t0 = time.perf_counter()
-    compiled, statuses = compile_for_dataset(rules, dataset, mapping)
+    runnable, statuses = compile_for_dataset(rules, dataset, mapping)
     status_of = {id(s.rule): s for s in statuses}
+    compiled = [c for c in runnable if c.aggregation is None]
     queries = 0
     if mode == "per-rule":
         for c in compiled:
@@ -310,4 +342,16 @@ def hunt(
                     status_of[id(rule)].matches += 1
                     if on_match:
                         on_match(Match(rule, ev))
+    for c in runnable:
+        if c.aggregation is None:
+            continue
+        q = aggregate_query(c, dataset.view, prefilter=prefilter and mode == "batch")
+        cur = dataset.con.execute(q.text(), q.params())
+        queries += 1
+        st = status_of[id(c.rule)]
+        for row in cur.fetchall():
+            st.matches += 1
+            if on_aggregate:
+                start, end, group, value, count = c.aggregation.unpack(row)
+                on_aggregate(AggregateMatch(c.rule, c.aggregation.spec.text, group, value, count, start, end))
     return HuntResult(statuses, list(load_failures), time.perf_counter() - t0, queries)
