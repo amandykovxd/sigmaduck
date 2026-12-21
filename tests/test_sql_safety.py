@@ -146,6 +146,26 @@ def test_hostile_field_names_are_quoted(tmp_path: Path, name: str) -> None:
     assert _ids(ds, q, inline=True) == [1]
 
 
+@pytest.mark.parametrize("name", ['a"b', 'x"; DROP TABLE events; --', "sp ace", "dot.ted", "ünï"])
+def test_hostile_column_names_in_aggregations(tmp_path: Path, name: str) -> None:
+    import datetime as dt
+
+    from sigmaduck.mapping import parse_mapping
+
+    # group-by, aggregated and timestamp columns, all with hostile names via the mapping
+    group, value, ts = name, name + " v", name + " ts"
+    mapping = parse_mapping({"name": "m", "timestamp": ts, "fields": {"G": group, "V": value}})
+    rows = [{"id": i, group: "g", value: v, ts: f"2026-12-01 10:00:0{i}"} for i, v in ((1, "a"), (2, "b"), (3, "a"))]
+    p = tmp_path / "e.jsonl"
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    ds = Dataset([str(p)], con=duckdb.connect())
+    rule = load_rule_text("title: t\nlogsource: {}\ndetection:\n  s: {id|gte: 1}\n  timeframe: 1m\n  condition: s | count(V) by G > 1\n")
+    q = Compiler(mapping, schema=ds).compile(rule).query(ds.view)
+    expected = [(dt.datetime(2026, 12, 1, 10, 0), dt.datetime(2026, 12, 1, 10, 1), "g", 2, 3)]
+    assert ds.con.execute(q.text(), q.params()).fetchall() == expected
+    assert ds.con.execute(q.inline()).fetchall() == expected
+
+
 @settings(max_examples=150, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(value=TEXT, data=TEXT)
 def test_cased_equality_property(value: str, data: str) -> None:

@@ -9,6 +9,7 @@ name lives in. Example::
     unmapped_fields: passthrough      # or: error
     unmatched_logsource: skip         # or: passthrough
     keyword_fields: [Message]         # columns searched by keyword (list) detections
+    timestamp: TimeCreated            # event time column, used for aggregation timeframes
     fields:                           # global renames, apply to every log source
       EventID: EventID
     placeholders:                     # values for the |expand modifier
@@ -93,6 +94,7 @@ class FieldMapping:
     unmatched_logsource: str = "passthrough"
     keyword_fields: tuple[ColumnPath, ...] | None = None
     placeholders: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    timestamp: ColumnPath | None = None  # column with the event time (for aggregation timeframes)
 
     def sources_for(self, ls: LogSource) -> list[SourceMapping]:
         """Log-source entries that apply to a rule; ``[]`` means the rule is skipped."""
@@ -122,7 +124,7 @@ IDENTITY = FieldMapping()
 def parse_mapping(doc: Any, where: str = "<mapping>") -> FieldMapping:
     if not isinstance(doc, dict):
         raise MappingError(f"{where}: mapping file must be a YAML mapping")
-    known = {"name", "description", "fields", "logsources", "unmapped_fields", "unmatched_logsource", "keyword_fields", "placeholders"}
+    known = {"name", "description", "fields", "logsources", "unmapped_fields", "unmatched_logsource", "keyword_fields", "placeholders", "timestamp"}
     unknown = set(doc) - known
     if unknown:
         raise MappingError(f"{where}: unknown keys {sorted(unknown)}")
@@ -178,6 +180,7 @@ def parse_mapping(doc: Any, where: str = "<mapping>") -> FieldMapping:
     for k, v in ph_raw.items():
         vals = v if isinstance(v, list) else [v]
         placeholders[str(k)] = tuple(str(x) for x in vals)
+    ts = doc.get("timestamp")
     return FieldMapping(
         name=str(doc.get("name") or where),
         description=str(doc.get("description") or ""),
@@ -187,6 +190,7 @@ def parse_mapping(doc: Any, where: str = "<mapping>") -> FieldMapping:
         unmatched_logsource=unmatched,
         keyword_fields=keyword_fields,
         placeholders=placeholders,
+        timestamp=None if ts is None else _column(ts, f"{where}: timestamp"),
     )
 
 

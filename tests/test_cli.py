@@ -48,6 +48,31 @@ def test_compile_reports_missing_columns(tmp_path: Path) -> None:
     assert "columns not in data (treated as no match): Nope" in out
 
 
+def test_compile_aggregation_rule(tmp_path: Path) -> None:
+    rule = RULES / "sec_failed_logons_many_accounts_one_source.yml"
+    rc, out = run("compile", "-m", "windows", "-d", str(DATA), str(rule))
+    assert rc == 0
+    assert "-- aggregation: count(TargetUserName) by IpAddress > 3, in fixed 5m windows from 1970-01-01 00:00 UTC; one row per group" in out
+    assert "GROUP BY" in out and 'time_bucket(to_seconds(300), "TimeCreated"' in out
+    assert "HAVING count(DISTINCT" in out and out.rstrip().endswith(";")
+    rc, out = run("compile", "--params", "-m", "windows", "--timestamp", "EventTime", str(rule))
+    assert rc == 0
+    assert '"EventTime"' in out and '"TimeCreated"' not in out
+    assert json.loads(out.split("-- params: ", 1)[1])[-1] == 3
+
+
+def test_hunt_timestamp_option(capsys: pytest.CaptureFixture[str]) -> None:
+    rule = str(RULES / "sec_failed_logons_many_accounts_one_source.yml")
+    # without a mapping there is no timestamp column, so the timeframe cannot be used
+    rc, out = run("hunt", "-r", rule, "-d", str(DATA), "-v")
+    assert rc == 0 and out == ""
+    err = capsys.readouterr().err
+    assert "unsupported 1" in err and "timeframe-without-timestamp" in err
+    rc, out = run("hunt", "-r", rule, "-d", str(DATA), "--timestamp", "TimeCreated")
+    assert rc == 0
+    assert [json.loads(line)["aggregation"]["group"] for line in out.splitlines()] == [{"IpAddress": "10.20.4.99"}]
+
+
 def test_compile_error_exit_code(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     bad = tmp_path / "bad.yml"
     bad.write_text("title: x\n", encoding="utf-8")
@@ -60,10 +85,23 @@ def test_hunt_jsonl(capsys: pytest.CaptureFixture[str]) -> None:
     rc, out = run("hunt", "-r", str(RULES), "-d", str(DATA), "-m", "windows")
     assert rc == 0
     lines = [json.loads(line) for line in out.splitlines()]
-    assert len(lines) == 9
+    assert len(lines) == 10
     assert {"rule", "event"} == set(lines[0])
-    # one scan per log source: process_creation, network_connection, registry_set
-    assert "6 rules run in 3 queries, 9 matches" in capsys.readouterr().err
+    # one line per group for the aggregation rule, after the event matches
+    assert lines[-1] == {
+        "rule": {"id": "6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e07", "title": "Failed Logons For Many Accounts From One Source", "level": "medium"},
+        "aggregation": {
+            "condition": "count(TargetUserName) by IpAddress > 3",
+            "group": {"IpAddress": "10.20.4.99"},
+            "window_start": "2026-12-01T09:40:00",
+            "window_end": "2026-12-01T09:45:00",
+            "value": 4,
+            "event_count": 5,
+        },
+    }
+    # one scan per log source (process_creation, network_connection, registry_set),
+    # plus one query for the aggregation rule
+    assert "7 rules run in 4 queries, 10 matches" in capsys.readouterr().err
 
 
 def test_hunt_no_prefilter_same_matches(capsys: pytest.CaptureFixture[str]) -> None:
@@ -72,7 +110,7 @@ def test_hunt_no_prefilter_same_matches(capsys: pytest.CaptureFixture[str]) -> N
     rc, out_np = run("hunt", "-r", str(RULES), "-d", str(DATA), "-m", "windows", "--no-prefilter")
     assert rc == 0
     assert sorted(out.splitlines()) == sorted(out_np.splitlines())
-    assert "6 rules run in 1 queries, 9 matches" in capsys.readouterr().err
+    assert "7 rules run in 2 queries, 10 matches" in capsys.readouterr().err
 
 
 def test_hunt_table_output_file_and_level(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

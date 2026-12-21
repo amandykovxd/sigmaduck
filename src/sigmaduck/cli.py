@@ -10,15 +10,16 @@ import json
 import sys
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any, TextIO
 
 from . import __version__
 from .compiler import Compiler
 from .coverage import run_coverage
-from .engine import Dataset, Match, hunt, load_rules
+from .engine import AggregateMatch, Dataset, Match, hunt, load_rules
 from .errors import SigmaDuckError
 from .mapping import IDENTITY, FieldMapping, builtin_mappings, load_mapping
-from .rule import load_rule
+from .rule import SigmaRule, load_rule
 
 
 def _json_default(o: Any) -> Any:
@@ -31,12 +32,13 @@ def _json_default(o: Any) -> Any:
     return str(o)
 
 
-def _mapping(arg: str | None) -> FieldMapping:
-    return IDENTITY if arg is None else load_mapping(arg)
+def _mapping(arg: str | None, timestamp: str | None = None) -> FieldMapping:
+    mapping = IDENTITY if arg is None else load_mapping(arg)
+    return mapping if timestamp is None else replace(mapping, timestamp=(timestamp,))
 
 
 def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
-    mapping = _mapping(ns.mapping)
+    mapping = _mapping(ns.mapping, ns.timestamp)
     schema = Dataset(ns.data) if ns.data else None
     compiler = Compiler(mapping, schema=schema, keyword_fields=[(k,) for k in ns.keyword_field] if ns.keyword_field else None)
     rc = 0
@@ -52,6 +54,10 @@ def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
         if i:
             out.write("\n")
         out.write(f"-- {rule.title}" + (f" ({rule.id})" if rule.id else "") + "\n")
+        if compiled.aggregation is not None:
+            agg = compiled.aggregation
+            window = f", in fixed {rule.timeframe} windows from 1970-01-01 00:00 UTC" if agg.timeframe is not None else ""
+            out.write(f"-- aggregation: {agg.spec.text}{window}; one row per group\n")
         if compiled.missing_columns:
             out.write("-- columns not in data (treated as no match): " + ", ".join(".".join(p) for p in sorted(compiled.missing_columns)) + "\n")
         if ns.params:
@@ -63,7 +69,7 @@ def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
 
 
 def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
-    mapping = _mapping(ns.mapping)
+    mapping = _mapping(ns.mapping, ns.timestamp)
     rules, failures = load_rules(ns.rules)
     if ns.level:
         order = ["informational", "low", "medium", "high", "critical"]
@@ -73,14 +79,41 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
     sink = open(ns.output, "w", encoding="utf-8") if ns.output else out  # noqa: SIM115
     counts: dict[str, int] = {}
 
-    def on_match(m: Match) -> None:
+    def emit(rule: SigmaRule, key: str, value: Any) -> None:
         if ns.format == "jsonl":
-            rec = {"rule": {"id": m.rule.id, "title": m.rule.title, "level": m.rule.level}, "event": m.event}
+            rec = {"rule": {"id": rule.id, "title": rule.title, "level": rule.level}, key: value}
             sink.write(json.dumps(rec, default=_json_default, ensure_ascii=False) + "\n")
-        counts[m.rule.display_id] = counts.get(m.rule.display_id, 0) + 1
+        counts[rule.display_id] = counts.get(rule.display_id, 0) + 1
+
+    def on_match(m: Match) -> None:
+        emit(m.rule, "event", m.event)
+
+    def on_aggregate(m: AggregateMatch) -> None:
+        emit(
+            m.rule,
+            "aggregation",
+            {
+                "condition": m.condition,
+                "group": m.group,
+                "window_start": m.window_start,
+                "window_end": m.window_end,
+                "value": m.value,
+                "event_count": m.event_count,
+            },
+        )
 
     try:
-        res = hunt(dataset, rules, mapping, on_match=on_match, mode=ns.mode, batch_size=ns.batch_size, load_failures=failures, prefilter=not ns.no_prefilter)
+        res = hunt(
+            dataset,
+            rules,
+            mapping,
+            on_match=on_match,
+            on_aggregate=on_aggregate,
+            mode=ns.mode,
+            batch_size=ns.batch_size,
+            load_failures=failures,
+            prefilter=not ns.no_prefilter,
+        )
     finally:
         if ns.output:
             sink.close()
@@ -138,6 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--data", "-d", action="append", help="compile against the schema of these files (column types, missing columns)")
     c.add_argument("--table", default="events", help="table name used in FROM (default: events)")
     c.add_argument("--keyword-field", action="append", help="column(s) searched by keyword detections")
+    c.add_argument("--timestamp", help="column with the event time, for aggregation timeframes (overrides the mapping)")
     c.add_argument("--params", action="store_true", help="print '?' placeholders plus a JSON parameter list instead of inlined literals")
     c.set_defaults(func=cmd_compile)
 
@@ -145,8 +179,13 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--rules", "-r", action="append", required=True, help="rule file or directory (repeatable)")
     h.add_argument("--data", "-d", action="append", required=True, help="data file or glob, .parquet / .jsonl / .ndjson / .json (repeatable)")
     h.add_argument("--mapping", "-m", help="mapping YAML file or built-in name")
+    h.add_argument("--timestamp", help="column with the event time, for aggregation timeframes (overrides the mapping)")
     h.add_argument(
-        "--format", "-f", choices=["jsonl", "table", "none"], default="jsonl", help="jsonl: one line per (event, rule) match; table: match counts per rule"
+        "--format",
+        "-f",
+        choices=["jsonl", "table", "none"],
+        default="jsonl",
+        help="jsonl: one line per (event, rule) match, or per group for aggregation rules; table: match counts per rule",
     )
     h.add_argument("--output", "-o", help="write JSONL matches to this file instead of stdout")
     h.add_argument("--mode", choices=["batch", "per-rule"], default="batch", help="batch: many rules per table scan (default); per-rule: one query per rule")

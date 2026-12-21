@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,7 @@ class SigmaRule:
     tags: tuple[str, ...] = ()
     source: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    timeframe: str | None = None  # detection.timeframe as written, e.g. "5m"
 
     @property
     def display_id(self) -> str:
@@ -75,6 +77,17 @@ class SigmaRule:
 
 
 _NON_SEARCH_KEYS = frozenset({"condition", "timeframe"})
+_TIMEFRAME_RE = re.compile(r"^(\d+)([smhd])$")
+_TIMEFRAME_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_timeframe(text: str) -> int:
+    """A ``timeframe`` in seconds. The spec's format is a number followed by a
+    lowercase unit: ``s``, ``m``, ``h`` or ``d`` (``30s``, ``5m``, ``24h``, ``7d``)."""
+    m = _TIMEFRAME_RE.match(text.strip())
+    if m is None or int(m.group(1)) == 0:
+        raise RuleParseError(f"invalid timeframe {text!r}: expected a positive number followed by s, m, h or d, e.g. 5m")
+    return int(m.group(1)) * _TIMEFRAME_UNITS[m.group(2)]
 
 
 def _parse_item(key: str, value: Any, where: str) -> DetectionItem:
@@ -155,9 +168,8 @@ def parse_rule(doc: Any, source: str | None = None) -> SigmaRule:
         conditions = tuple(cond)
     else:
         raise RuleParseError(f"{where}: missing or invalid condition")
-    if "timeframe" in detection:
-        # Only meaningful together with aggregations, which are rejected later; keep going.
-        pass
+    # Only used by aggregations (spec); checked when the rule is compiled.
+    timeframe = _opt_str(detection, "timeframe")
     detections: dict[str, SearchNode] = {}
     for name, value in detection.items():
         if name in _NON_SEARCH_KEYS:
@@ -178,6 +190,7 @@ def parse_rule(doc: Any, source: str | None = None) -> SigmaRule:
         tags=tuple(str(t) for t in tags) if isinstance(tags, list) else (),
         source=source,
         raw=doc,
+        timeframe=timeframe,
     )
 
 

@@ -54,7 +54,8 @@ flowchart LR
 - **`rule.py`** loads YAML into `AllOf` (maps), `AnyOf` (lists) and `DetectionItem`
   (`field|mod1|mod2: values`). Values stay raw until the modifiers say what they are.
 - **`condition.py`** is a hand-written recursive-descent parser with the spec's
-  precedence (`or` < `and` < `not` < `x of` < parentheses).
+  precedence (`or` < `and` < `not` < `x of` < parentheses). An aggregation after `|`
+  (`count(x) by y > 3`) is parsed separately.
 - **`compiler.py`** applies modifiers in order and builds a small boolean tree, folds
   constants (a missing column is `FALSE`), merges ORed string matches on one column into
   one regex, and pretty-prints SQL. All values become `Param`s, rendered as `?`.
@@ -63,7 +64,8 @@ flowchart LR
   Security 4688 both provide `process_creation`), the rule is compiled once per entry
   and the results are ORed.
 - **`engine.py`** creates a DuckDB view over the files (`union_by_name`), answers the
-  compiler's schema questions and runs the rules.
+  compiler's schema questions and runs the rules: event rules several per scan,
+  aggregation rules one `GROUP BY` query each.
 
 ## Install
 
@@ -75,8 +77,9 @@ pip install -e .                               # dependencies: duckdb, PyYAML
 
 ## Usage
 
-These outputs come from the files in [`examples/`](examples/): six hand-written rules
-and 14 Sysmon/Security events. `tests/test_examples.py` pins the same results.
+These outputs come from the files in [`examples/`](examples/): seven hand-written rules
+(one of them an aggregation) and 23 Windows events. `tests/test_examples.py` pins the
+same results.
 
 ### `compile`: print the SQL
 
@@ -124,15 +127,20 @@ prints `?` placeholders and a JSON list of parameters, which is what `hunt` exec
 
 ```text
 $ sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows -f table
-[sigmaduck] 6 rules run in 1 queries, 9 matches, 0.13s; skipped 0, unsupported 0, errors 0, unparseable files 0
+[sigmaduck] 7 rules run in 4 queries, 10 matches, 0.03s; skipped 0, unsupported 0, errors 0, unparseable files 0
  matches  level         rule                                               id
        2  high          Office Application Spawning A Shell                6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e03
        2  medium        Outbound Connection From Script Host To Public IP  6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e04
        2  high          PowerShell With Encoded Command                    6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e01
        1  high          Certutil Used To Download A File                   6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e06
+       1  medium        Failed Logons For Many Accounts From One Source    6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e07
        1  critical      LSASS Memory Dump Via Comsvcs MiniDump             6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e02
        1  medium        Run Key Pointing To User-Writable Folder           6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e05
 ```
+
+One query per log source for the event rules (process creation, network connection,
+registry), plus one for the aggregation rule. For an aggregation rule, "matches" are
+groups, not events.
 
 The default output is one JSON line per (event, rule) match:
 
@@ -142,6 +150,18 @@ $ sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows --le
 ```
 
 (Shortened; the real line includes every column, `null` where the event has no value.)
+An aggregation rule reports one line per group and time window instead, after the
+event matches:
+
+```text
+$ sigmaduck hunt -r examples/rules/sec_failed_logons_many_accounts_one_source.yml -d examples/data/events.jsonl -m windows 2>/dev/null
+{"rule": {"id": "6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e07", "title": "Failed Logons For Many Accounts From One Source", "level": "medium"}, "aggregation": {"condition": "count(TargetUserName) by IpAddress > 3", "group": {"IpAddress": "10.20.4.99"}, "window_start": "2026-12-01T09:40:00", "window_end": "2026-12-01T09:45:00", "value": 4, "event_count": 5}}
+```
+
+`value` is what the condition compared (here: 4 different accounts), `event_count` the
+number of matching events in the group. Without `timeframe` the window fields are
+`null`, without `by` the group is `{}`.
+
 `--data` accepts globs and can be repeated. `-v` lists rules that were skipped and why
 (log source not in the mapping, unsupported feature, every referenced column missing).
 
@@ -192,8 +212,14 @@ Measured against SigmaHQ/sigma at commit
 | `rules-placeholder/` | 1 / 25 | `\|expand`: works once placeholder values are given in a mapping |
 | all of the above | 3780 / 3806 (99.3%) | 26 × `expand` |
 
-The `unsupported/` and `deprecated/` folders aren't counted. `unsupported/` is mostly
-legacy `| count() by` aggregations, which sigmaduck rejects.
+The `unsupported/` and `deprecated/` folders aren't in the table. `unsupported/` is where
+SigmaHQ keeps rules its own converters can't handle, mostly legacy aggregations
+(`| count() by x > n`). With aggregation support, 73 / 87 of them run (27 / 87 before):
+all 46 `count` and `sum` rules now pass. The 14 left are 7 `near` aggregations,
+4 conditions that are not valid Sigma and 3 multi-document rules. With the `windows`
+mapping instead of the identity mapping it is 45 / 87: 28 of these rules are for DNS,
+firewall, web server, Zeek, Linux or cloud logs, which that mapping does not cover.
+`deprecated/` is 171 / 174.
 
 **Regression samples.** SigmaHQ includes real event samples for 474 rules
 (`regression_data/`: an EVTX file plus a JSON rendering, and the expected number of
@@ -310,6 +336,47 @@ favour wider batches; `--batch-size` lets you try.
 | `not selection` | | every detection item is `coalesce(..., FALSE)`, so a missing/NULL field doesn't match and `not` does |
 | a field the data doesn't have | `FALSE` | reported by `compile --data` and `hunt -v` |
 
+## Aggregations
+
+Legacy Sigma aggregations (Sigma 1.0: `condition: search | function(field) by group op n`)
+compile to one `GROUP BY` query that returns groups, not events:
+
+| Sigma | SQL | notes |
+|---|---|---|
+| `\| count() > n` | `count(*)` | number of events |
+| `\| count(field) > n` | `count(DISTINCT field)` | number of *different* values, as the spec says; NULL is not a value |
+| `sum` `min` `max` `avg` `(field)` | `sum(TRY_CAST(field AS DOUBLE))` ... | text that isn't a number counts as NULL |
+| `by group` | `GROUP BY group` | one field; events where it is NULL are left out |
+| `>` `>=` `<` `<=` `=` `==` | `HAVING ...` | |
+| `timeframe: 30s` / `5m` / `24h` / `7d` | `time_bucket(...)` | fixed windows, see below |
+| `\| near ...` | | not supported |
+
+- **Windows are fixed, not sliding.** `timeframe: 5m` cuts time into 5-minute windows
+  counted from 1970-01-01 00:00 UTC (09:00-09:05, 09:05-09:10, ...), and each group is
+  counted per window. Three events at 09:04 and three at 09:06 fall into different
+  windows, so `count() > 4` does not fire. Day windows start at midnight UTC; `7d`
+  windows start on Thursdays, since 1970-01-01 was one. A window includes its start
+  and excludes its end. pySigma's Splunk backend uses the same kind of window for
+  correlation rules (`bin _time span=...`).
+- **Event time** comes from the mapping's `timestamp:` column (`TimeCreated` in the
+  `windows` mapping) or from `--timestamp <column>` on `compile` and `hunt`. The column
+  may be TIMESTAMP, TIMESTAMP WITH TIME ZONE, DATE or ISO 8601 text. Text with `Z` or an
+  offset is converted to UTC; text without one is taken as UTC, whatever the machine's
+  time zone. Events whose time is missing or unreadable are left out. A rule with a
+  `timeframe` but no timestamp column is reported as unsupported
+  (`timeframe-without-timestamp`); a timestamp column that the data doesn't have skips it.
+- **Groups use exact values**: `whoami` and `WHOAMI` are two groups, although the
+  search part matches both. Without `by`, all matching events form one group.
+- **Only groups that have events exist.** `count() by TaskName < 5` reports task names
+  seen fewer than 5 times, not ones never seen, and no events means no output.
+- With several log-source entries (Sysmon 1 and Security 4688 for `process_creation`),
+  the group and the field are read from the columns of the entry each event matched.
+  An event that matches two entries is counted once.
+- `hunt` runs each aggregation rule as its own query, after the event rules. In batch
+  mode the log-source pre-filter runs first, as for event rules.
+- An aggregation inside a condition list (`condition: [a | count() > 5, b]`) is not
+  supported.
+
 ## Supported features
 
 | feature | status |
@@ -319,7 +386,7 @@ favour wider batches; `--batch-size` lets you try.
 | modifiers listed above | supported |
 | placeholders (`\|expand`) | only with values in a mapping file |
 | log-source mapping (conditions + field renames, STRUCT paths) | supported, YAML; one built-in `windows` mapping |
-| legacy aggregations (`\| count() by x > n`), `timeframe` | **not supported** (rejected) |
+| legacy aggregations (`\| count() by x > n`), `timeframe` | supported: `count` `sum` `min` `max` `avg`, one `by` field, fixed time windows (see [Aggregations](#aggregations)); `near` is not |
 | correlation rules, Sigma filters, multi-document (`action: global`) rules | **not supported** (rejected) |
 | pySigma processing pipelines | **not supported**; sigmaduck has its own simpler mapping format |
 | other SQL engines | no; the SQL uses DuckDB functions |
@@ -343,14 +410,17 @@ favour wider batches; `--batch-size` lets you try.
 - Only the positive regression samples check behaviour against SigmaHQ; there is no
   differential test against pySigma output yet.
 - Performance work is basic (see benchmark): there is no rule de-duplication across
-  rules and no parallelism beyond DuckDB's own.
+  rules and no parallelism beyond DuckDB's own. Each aggregation rule scans the data
+  once more.
+- Aggregation windows are fixed, not sliding (see [Aggregations](#aggregations)), and a
+  mapping has one timestamp column for all its log sources.
 
 ## Roadmap
 
 Open items are tracked as [GitHub issues](https://github.com/amandykovxd/sigmaduck/issues):
 more built-in mappings (ECS, flat Winlogbeat, auditd),
-`count() by` aggregations as `GROUP BY` windows,
-correlation rules, Parquet output for matches, and a differential test against pySigma.
+correlation rules (which would also cover `near`), Parquet output for matches, and a
+differential test against pySigma.
 
 ## Development
 
