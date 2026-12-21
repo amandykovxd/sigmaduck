@@ -1,0 +1,7 @@
+title: near
+logsource: {}
+detection:
+  a: {x: 1}
+  b: {y: 2}
+  timeframe: 1m
+  condition: a | near b

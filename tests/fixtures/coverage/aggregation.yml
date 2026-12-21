@@ -2,4 +2,5 @@ title: agg
 logsource: {}
 detection:
   s: {a: x}
-  condition: s | count() by b > 3
+  timeframe: 5m
+  condition: s | count(c) by b > 3

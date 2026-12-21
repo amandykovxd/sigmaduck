@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import duckdb
@@ -30,6 +30,8 @@ from .sql import quote_ident
 # Keyword (full-text) detections need to know which column(s) to search. Without
 # data there is no schema, so coverage compiles them against this placeholder column.
 COVERAGE_KEYWORD_COLUMN: ColumnPath = ("_raw",)
+# Likewise for aggregation timeframes, when the mapping names no timestamp column.
+COVERAGE_TIMESTAMP_COLUMN: ColumnPath = ("_time",)
 
 
 @dataclass
@@ -115,6 +117,8 @@ def run_coverage(paths: Iterable[str | Path], mapping: FieldMapping = IDENTITY, 
     from .engine import iter_rule_files
 
     report = CoverageReport()
+    if mapping.timestamp is None:
+        mapping = replace(mapping, timestamp=COVERAGE_TIMESTAMP_COLUMN)
     compiler = Compiler(mapping, schema=None, keyword_fields=[COVERAGE_KEYWORD_COLUMN])
     con = duckdb.connect()
     for f in iter_rule_files(paths):

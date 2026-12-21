@@ -11,6 +11,9 @@ Semantics (see README "Matching semantics"):
   ``coalesce(..., FALSE)``, so ``not selection`` matches events where the field is
   missing/NULL -- the usual Sigma backend behaviour.
 * Every rule value is passed as a bound parameter, never spliced into the SQL text.
+* A legacy aggregation (``selection | count(field) by group > 10``) becomes a
+  ``GROUP BY`` / ``HAVING`` query over the matching events, with fixed time windows
+  when the rule has a ``timeframe`` (see :meth:`CompiledRule.aggregate_query`).
 """
 
 from __future__ import annotations
@@ -19,13 +22,13 @@ import ipaddress
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
-from .condition import And, CondNode, Ident, Not, OfPattern, Or, parse_condition
-from .errors import RuleParseError, SigmaDuckError, UnsupportedFeature
+from .condition import Aggregation, And, CondNode, Ident, Not, OfPattern, Or, parse_rule_condition
+from .errors import MappingError, RuleParseError, SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping, SourceMapping
-from .rule import AllOf, AnyOf, DetectionItem, Scalar, SearchNode, SigmaRule
-from .sql import FALSE, SQL, TRUE, Param, ParamValue, column_ref
+from .rule import AllOf, AnyOf, DetectionItem, Scalar, SearchNode, SigmaRule, parse_timeframe
+from .sql import FALSE, SQL, TRUE, Param, ParamValue, column_ref, quote_ident
 from .values import SigmaString, Wildcard, b64, b64_offsets, encode_text
 
 # ---------------------------------------------------------------------------------
@@ -223,6 +226,16 @@ _PLACEHOLDER_RE = re.compile(r"(?<!\\)%(\w+)%")
 
 
 @dataclass(frozen=True)
+class AggregateColumns:
+    """Where one log-source branch of an aggregation rule finds the group-by field and
+    the aggregated field: ``(quoted column reference, DuckDB type)``, or None when the
+    rule has no such field or the data has no such column."""
+
+    group: tuple[str, str] | None = None
+    value: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
 class SourcePart:
     """One log-source branch of a compiled rule: the rule matches an event when, for
     some part, both ``condition`` (the mapping's log-source condition) and ``body``
@@ -231,12 +244,47 @@ class SourcePart:
     source: str
     condition: _Expr
     body: _Expr
+    aggregate: AggregateColumns | None = None  # aggregation rules only
 
     def condition_sql(self) -> SQL:
         return _render_flat(_coalesce(self.condition))
 
     def body_sql(self) -> SQL:
         return _render_flat(self.body)
+
+
+@dataclass(frozen=True)
+class CompiledAggregation:
+    """The aggregation of a compiled rule. ``timeframe`` is in seconds; ``timestamp``
+    is the event time as a UTC ``TIMESTAMP`` expression (both only with a timeframe)."""
+
+    spec: Aggregation
+    timeframe: int | None = None
+    timestamp: SQL | None = None
+
+    def unpack(self, row: Sequence[Any]) -> tuple[Any, Any, dict[str, Any], Any, Any]:
+        """``(window_start, window_end, group, value, event_count)`` from a row of
+        :meth:`CompiledRule.aggregate_query`; ``group`` maps the Sigma group-by field
+        to its value (empty without ``by``), the window is None without a timeframe."""
+        start = end = None
+        i = 0
+        if self.timeframe is not None:
+            start, end, i = row[0], row[1], 2
+        group: dict[str, Any] = {}
+        if self.spec.group_by is not None:
+            group[self.spec.group_by] = row[i]
+            i += 1
+        return start, end, group, row[i], row[i + 1]
+
+
+# Internal column names of the aggregation query (prefixed so they cannot clash with
+# columns of the data).
+WINDOW_COLUMN = "__sigmaduck_window"
+GROUP_COLUMN = "__sigmaduck_group"
+VALUE_COLUMN = "__sigmaduck_value"
+PART_FLAG = "__sigmaduck_part_{}"
+# Time windows are consecutive intervals of length `timeframe`, counted from the Unix epoch.
+EPOCH = "TIMESTAMP '1970-01-01 00:00:00'"
 
 
 @dataclass
@@ -248,6 +296,7 @@ class CompiledRule:
     missing_columns: set[ColumnPath] = field(default_factory=set)
     sources: list[str] = field(default_factory=list)
     regexes: list[str] = field(default_factory=list)  # patterns as passed to regexp_matches
+    aggregation: CompiledAggregation | None = None
 
     @property
     def where(self) -> SQL:
@@ -261,9 +310,155 @@ class CompiledRule:
         return self.expr == _FALSE
 
     def query(self, table: str = "events") -> SQL:
-        from .sql import quote_ident
-
+        """The rule as one query: the matching events, or for an aggregation rule the
+        groups that satisfy the aggregation (:meth:`aggregate_query`)."""
+        if self.aggregation is not None:
+            return self.aggregate_query(table)
         return SQL(f"SELECT *\nFROM {quote_ident(table)}\nWHERE ", self.where)
+
+    def aggregate_query(self, table: str = "events", rows: SQL | None = None) -> SQL:
+        """``GROUP BY`` / ``HAVING`` query for an aggregation rule, one row per group
+        (and time window) that satisfies the condition. Columns: ``window_start`` and
+        ``window_end`` (only with a timeframe), the group-by value (named after the
+        Sigma field), ``value`` (the aggregate) and ``event_count``.
+
+        ``rows`` replaces the relation of matching events (by default
+        ``SELECT * FROM table WHERE <rule>``) and must keep every column of the data;
+        the engine passes a version pre-filtered by log source.
+
+        * Events whose group-by value is NULL (or with a timeframe, whose timestamp is
+          NULL or not parseable) are not counted; a group exists only if events match.
+        * ``count(field)`` counts distinct non-NULL values; values compare exactly.
+        * With a timeframe, windows are fixed: ``[start, start + timeframe)``, with
+          starts at multiples of the timeframe since 1970-01-01 00:00 UTC.
+        * An event that matches several log-source entries counts once, with the
+          field names of the first matching entry.
+        """
+        a = self.aggregation
+        if a is None:
+            raise ValueError(f"{self.rule.display_id}: not an aggregation rule")
+        spec = a.spec
+        need_flags = False
+
+        def choose(exprs: list[SQL], null_type: str) -> SQL:
+            """One expression for all parts: CASE on the part flags if they differ."""
+            nonlocal need_flags
+            if not exprs or all(e == exprs[0] for e in exprs):
+                e = exprs[0] if exprs else _NULL
+                return SQL(f"CAST(NULL AS {null_type})") if e == _NULL else e
+            need_flags = True
+            whens = [SQL(f"WHEN {quote_ident(PART_FLAG.format(i))} THEN ", e) for i, e in enumerate(exprs[:-1])]
+            return SQL("CASE ", SQL.join(" ", whens), " ELSE ", exprs[-1], " END")
+
+        aggs = [p.aggregate or AggregateColumns() for p in self.parts]
+        cols: list[SQL] = []
+        keys: list[str] = []
+        if a.timeframe is not None:
+            ts = a.timestamp if a.timestamp is not None else SQL("CAST(NULL AS TIMESTAMP)")
+            cols.append(SQL("time_bucket(to_seconds(", Param(a.timeframe), "), ", ts, f", {EPOCH}) AS {quote_ident(WINDOW_COLUMN)}"))
+            keys.append(quote_ident(WINDOW_COLUMN))
+        if spec.group_by is not None:
+            group = choose(_aggregate_exprs([x.group for x in aggs], numeric=False), "VARCHAR")
+            cols.append(SQL(group, f" AS {quote_ident(GROUP_COLUMN)}"))
+            keys.append(quote_ident(GROUP_COLUMN))
+        numeric = spec.function != "count"
+        if spec.field is not None:
+            value = choose(_aggregate_exprs([x.value for x in aggs], numeric=numeric), "DOUBLE" if numeric else "VARCHAR")
+            cols.append(SQL(value, f" AS {quote_ident(VALUE_COLUMN)}"))
+
+        # Nesting, innermost first: matching events, part flags (only if a CASE needs
+        # them), the projection above, then the aggregate.
+        depth = 1 + bool(cols) + need_flags
+        pad = "  " * depth
+        rel = SQL(pad, rows) if rows is not None else SQL(f"{pad}SELECT *\n{pad}FROM {quote_ident(table)}\n{pad}WHERE ", render(self.expr, indent=depth))
+        if need_flags:
+            depth -= 1
+            pad = "  " * depth
+            flags = [SQL(_parenthesized(_and([p.condition, p.body])), f" AS {quote_ident(PART_FLAG.format(i))}") for i, p in enumerate(self.parts[:-1])]
+            rel = SQL(f"{pad}SELECT *, ", SQL.join(", ", flags), f"\n{pad}FROM (\n", rel, f"\n{pad})")
+        if cols:
+            depth -= 1
+            pad = "  " * depth
+            rel = SQL(f"{pad}SELECT\n", SQL.join(",\n", (SQL(pad, "  ", c) for c in cols)), f"\n{pad}FROM (\n", rel, f"\n{pad})")
+
+        v = quote_ident(VALUE_COLUMN)
+        agg = "count(*)" if spec.field is None else f"count(DISTINCT {v})" if spec.function == "count" else f"{spec.function}({v})"
+        select: list[SQL] = []
+        if a.timeframe is not None:
+            w = quote_ident(WINDOW_COLUMN)
+            select += [SQL(f"{w} AS window_start"), SQL(f"{w} + to_seconds(", Param(a.timeframe), ") AS window_end")]
+        if spec.group_by is not None:
+            select.append(SQL(f"{quote_ident(GROUP_COLUMN)} AS {quote_ident(spec.group_by)}"))
+        select += [SQL(f"{agg} AS value"), SQL("count(*) AS event_count")]
+        out = SQL("SELECT\n", SQL.join(",\n", (SQL("  ", s) for s in select)), "\nFROM (\n", rel, "\n)")
+        having = SQL(f"{agg} {spec.op} ", Param(spec.value))
+        if not keys:  # one global group, which must not exist without events
+            return SQL(out, "\nHAVING count(*) > 0 AND ", having)
+        return SQL(
+            out,
+            "\nWHERE ",
+            " AND ".join(f"{k} IS NOT NULL" for k in keys),
+            "\nGROUP BY ",
+            ", ".join(keys),
+            "\nHAVING ",
+            having,
+            "\nORDER BY ",
+            ", ".join(keys),
+        )
+
+
+_NULL = SQL("NULL")
+
+
+def _parenthesized(expr: _Expr) -> SQL:
+    flat = _render_flat(expr)
+    return flat if isinstance(expr, _Op) else SQL("(", flat, ")")
+
+
+def _aggregate_exprs(cols: Sequence[tuple[str, str] | None], numeric: bool) -> list[SQL]:
+    """Per-part expressions for a group-by or aggregated field. Numeric aggregates
+    (sum/min/max/avg) read the field as DOUBLE (text that is not a number is NULL).
+    Otherwise values keep their type, unless the parts disagree on it, then all are text."""
+    types = {c[1].upper() for c in cols if c is not None}
+    out: list[SQL] = []
+    for c in cols:
+        if c is None:
+            out.append(_NULL)
+            continue
+        col, ctype = c
+        if numeric:
+            out.append(SQL(f"TRY_CAST({col if _is_numeric_type(ctype) else _as_text(col, ctype)} AS DOUBLE)"))
+        elif len(types) > 1 or ctype.upper() == "JSON":
+            out.append(SQL(_as_text(col, ctype)))
+        else:
+            out.append(SQL(col))
+    return out
+
+
+# Text that ends in a time with a UTC designator or offset ("...T10:00:00Z",
+# "...10:00:00.5+02:00") is parsed as TIMESTAMPTZ and converted to UTC; other text is
+# cast to TIMESTAMP and taken as UTC. (A plain cast to TIMESTAMP drops an offset, and a
+# cast to TIMESTAMPTZ reads text without one in the session's local time zone.)
+_TZ_SUFFIX_RE = r"\d:\d\d(:\d\d(\.\d+)?)?([zZ]|[+-]\d\d(:?\d\d)?)$"
+
+
+def _timestamp_expr(col: str, ctype: str) -> SQL:
+    """The event time as a UTC ``TIMESTAMP``, for time windows."""
+    t = ctype.upper()
+    if t == "TIMESTAMP":
+        return SQL(col)
+    if t == "TIMESTAMP WITH TIME ZONE":
+        return SQL(f"timezone('UTC', {col})")
+    if t in ("TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "DATE"):
+        return SQL(f"CAST({col} AS TIMESTAMP)")
+    if t in ("VARCHAR", "JSON"):
+        text = _as_text(col, ctype)
+        return SQL(
+            f"CASE WHEN regexp_matches({text}, ",
+            Param(_TZ_SUFFIX_RE),
+            f") THEN timezone('UTC', TRY_CAST({text} AS TIMESTAMPTZ)) ELSE TRY_CAST({text} AS TIMESTAMP) END",
+        )
+    raise MappingError(f"timestamp column {col} has type {ctype}; expected TIMESTAMP, DATE or ISO 8601 text")
 
 
 class Compiler:
@@ -286,22 +481,53 @@ class Compiler:
 
     def compile(self, rule: SigmaRule) -> CompiledRule:
         idents = list(rule.detections)
-        conds = [parse_condition(c, idents) for c in rule.conditions]
+        conds = [parse_rule_condition(c, idents) for c in rule.conditions]
+        aggs = [c.aggregation for c in conds if c.aggregation is not None]
+        if aggs and len(conds) > 1:
+            raise UnsupportedFeature("aggregation-in-condition-list")
+        spec = aggs[0] if aggs else None
         sources = self.mapping.sources_for(rule.logsource)
         if not sources:
             raise LogSourceNotMapped(f"no mapping for log source {rule.logsource} in mapping {self.mapping.name!r}")
         out = CompiledRule(rule=rule, expr=_FALSE)
+        timeframe, timestamp = self._timeframe(rule, out) if spec is not None else (None, None)
         per_source: list[_Expr] = []
         for src in sources:
             ctx = _Ctx(self, src, out)
-            body = _or(ctx.condition(c, rule) for c in conds)
+            body = _or(ctx.condition(c.search, rule) for c in conds)
             cond = _TRUE if src.conditions is None else ctx.search(src.conditions)
-            if _and([cond, body]) != _FALSE:
-                out.parts.append(SourcePart(src.name, cond, body))
-            per_source.append(_and([cond, body]))
+            matched = _and([cond, body])
+            cols = None
+            if spec is not None:
+                cols = ctx.aggregate_columns(spec)
+                if (spec.group_by is not None and cols.group is None) or (timeframe is not None and timestamp is None):
+                    matched = _FALSE  # no group-by value or no event time: never part of a group
+            if matched != _FALSE:
+                out.parts.append(SourcePart(src.name, cond, body, cols))
+            per_source.append(matched)
             out.sources.append(src.name)
         out.expr = _or(per_source)
+        if spec is not None:
+            out.aggregation = CompiledAggregation(spec, timeframe, timestamp)
         return out
+
+    def _timeframe(self, rule: SigmaRule, out: CompiledRule) -> tuple[int | None, SQL | None]:
+        """An aggregation rule's timeframe in seconds and its timestamp expression
+        (None if the data has no such column)."""
+        if rule.timeframe is None:
+            return None, None
+        seconds = parse_timeframe(rule.timeframe)
+        path = self.mapping.timestamp
+        if path is None:
+            raise UnsupportedFeature(
+                "timeframe-without-timestamp", f"timeframe {rule.timeframe} needs the event time: set 'timestamp' in the mapping or pass --timestamp"
+            )
+        out.columns.add(path)
+        ctype = self.column_type(path)
+        if ctype is None:
+            out.missing_columns.add(path)
+            return seconds, None
+        return seconds, _timestamp_expr(column_ref(path), ctype)
 
     # -- schema helpers ------------------------------------------------------------------
 
@@ -357,6 +583,23 @@ class _Ctx:
         if isinstance(node, AnyOf):
             return _or(self.search(i) for i in node.items)
         return self.item(node)
+
+    # -- aggregation -------------------------------------------------------------------
+
+    def aggregate_columns(self, spec: Aggregation) -> AggregateColumns:
+        return AggregateColumns(
+            group=None if spec.group_by is None else self._aggregate_column(spec.group_by),
+            value=None if spec.field is None else self._aggregate_column(spec.field),
+        )
+
+    def _aggregate_column(self, sigma_field: str) -> tuple[str, str] | None:
+        path = self.resolve(sigma_field)
+        self.out.columns.add(path)
+        ctype = self.c.column_type(path)
+        if ctype is None:
+            self.out.missing_columns.add(path)
+            return None
+        return column_ref(path), ctype
 
     # -- detection items ---------------------------------------------------------------
 
