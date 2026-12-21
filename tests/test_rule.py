@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from sigmaduck import RuleParseError, UnsupportedFeature, load_rule, load_rule_text
-from sigmaduck.rule import AllOf, AnyOf, DetectionItem
+from sigmaduck.rule import AllOf, AnyOf, DetectionItem, parse_timeframe
 
 BASE = "title: t\nlogsource: {product: windows, category: process_creation}\n"
 
@@ -84,3 +84,21 @@ def test_unsupported_rule_kinds(text: str, feature: str) -> None:
     with pytest.raises(UnsupportedFeature) as e:
         load_rule_text(text)
     assert e.value.feature == feature
+
+
+def test_timeframe_is_kept_and_not_a_search_identifier() -> None:
+    r = load_rule_text(BASE + "detection:\n  s: {a: 1}\n  timeframe: 5m\n  condition: s | count() > 2\n")
+    assert r.timeframe == "5m"
+    assert list(r.detections) == ["s"]
+    assert load_rule_text(BASE + "detection:\n  s: {a: 1}\n  condition: s\n").timeframe is None
+
+
+@pytest.mark.parametrize(("text", "seconds"), [("30s", 30), ("600s", 600), ("1m", 60), ("120m", 7200), ("24h", 86400), ("7d", 604800), (" 5m ", 300)])
+def test_parse_timeframe(text: str, seconds: int) -> None:
+    assert parse_timeframe(text) == seconds
+
+
+@pytest.mark.parametrize("bad", ["", "5", "m", "0m", "5M", "5w", "1.5h", "-1m", "5 m", "5min", "1h30m"])
+def test_invalid_timeframes(bad: str) -> None:
+    with pytest.raises(RuleParseError):
+        parse_timeframe(bad)
