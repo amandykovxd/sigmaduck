@@ -1,0 +1,20 @@
+title: Failed Logons For Many Accounts From One Source
+id: 6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e07
+status: experimental
+description: |
+    More than 3 different accounts fail to log on from the same IP address within a
+    5-minute window (password spraying). A legacy aggregation: the result is one row
+    per IP address and window, not the events.
+author: sigmaduck examples
+date: 2026-12-21
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4625
+  filter_machine_accounts:
+    TargetUserName|endswith: '$'
+  timeframe: 5m
+  condition: selection and not filter_machine_accounts | count(TargetUserName) by IpAddress > 3
+level: medium
