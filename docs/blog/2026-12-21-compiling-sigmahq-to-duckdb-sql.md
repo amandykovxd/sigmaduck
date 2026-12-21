@@ -320,7 +320,7 @@ Python 3.10 or newer:
 
 ```sh
 git clone https://github.com/amandykovxd/sigmaduck && cd sigmaduck
-python3 -m venv .venv && . .venv/bin/activate
+python3.12 -m venv .venv && . .venv/bin/activate  # any Python 3.10 or newer
 pip install -e .
 
 # the bundled examples: 7 rules, 23 events
