@@ -320,20 +320,24 @@ class RuleSet:
         return ResolvedCorrelation(rule, tuple(self._resolve(c, path) if isinstance(c, CorrelationRule) else c for c in children), aliases)
 
     def building_blocks(self, rules: Iterable[Rule]) -> list[Rule]:
-        """The rules that are not reported on their own: those that a correlation among
-        ``rules`` refers to, unless a correlation with ``generate: true`` does as well."""
-        hidden: list[Rule] = []
-        generated: list[Rule] = []
-        for r in rules:
-            if not isinstance(r, CorrelationRule):
-                continue
+        """The rules that are not to be reported on their own when ``rules`` are run: all
+        that the correlations among them refer to, also through other correlations. A
+        correlation with ``generate: true`` asks for the rules it refers to."""
+        used = [r for r in rules if isinstance(r, CorrelationRule)]
+        seen = {id(r) for r in used}
+        hidden: dict[int, Rule] = {}
+        generated: set[int] = set()
+        for r in used:
             for ref in r.rules:
                 try:
-                    (generated if r.generate else hidden).append(self.find(ref, r))
+                    child = self.find(ref, r)
                 except RuleReferenceError:
                     continue  # reported when the correlation is resolved
-        out: list[Rule] = []
-        for h in hidden:
-            if not any(h is r for r in generated + out):
-                out.append(h)
-        return out
+                if r.generate:
+                    generated.add(id(child))
+                else:
+                    hidden[id(child)] = child
+                if isinstance(child, CorrelationRule) and id(child) not in seen:
+                    seen.add(id(child))
+                    used.append(child)
+        return [r for i, r in hidden.items() if i not in generated]

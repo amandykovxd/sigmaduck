@@ -14,12 +14,13 @@ from dataclasses import replace
 from typing import Any, TextIO
 
 from . import __version__
-from .compiler import Compiler
+from .compiler import CompiledRule, Compiler
+from .correlation import CorrelationRule, Rule
+from .correlation_sql import CompiledCorrelation, compile_correlation
 from .coverage import run_coverage
-from .engine import AggregateMatch, Dataset, Match, hunt, load_rules
+from .engine import AggregateMatch, CorrelationMatch, Dataset, Match, hunt, load_rules, reference_rules
 from .errors import SigmaDuckError
 from .mapping import IDENTITY, FieldMapping, builtin_mappings, load_mapping
-from .rule import SigmaRule, load_rule
 
 
 def _json_default(o: Any) -> Any:
@@ -37,49 +38,83 @@ def _mapping(arg: str | None, timestamp: str | None = None) -> FieldMapping:
     return mapping if timestamp is None else replace(mapping, timestamp=(timestamp,))
 
 
+def _comment(text: str) -> str:
+    """An SQL comment. The text can come from a rule, so it must stay on its line."""
+    return f"-- {' '.join(text.split())}\n"
+
+
+def _title(rule: Rule) -> str:
+    return rule.title + (f" ({rule.id})" if rule.id else "")
+
+
 def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
     mapping = _mapping(ns.mapping, ns.timestamp)
     schema = Dataset(ns.data) if ns.data else None
     compiler = Compiler(mapping, schema=schema, keyword_fields=[(k,) for k in ns.keyword_field] if ns.keyword_field else None)
-    rc = 0
-    for i, path in enumerate(ns.rules):
+    rules: list[Rule] = []
+    errors: list[str] = []
+    library, failures = load_rules(ns.library)
+    for path in ns.rules:
         try:
-            rule = load_rule(path)
-            compiled = compiler.compile(rule)
+            loaded, failed = load_rules([path])
         except (SigmaDuckError, OSError) as e:
-            print(f"{path}: {e}", file=sys.stderr)
-            rc = 1
+            errors.append(f"{path}: {e}")
             continue
-        q = compiled.query(ns.table)
-        if i:
+        rules += loaded
+        failures += failed
+        errors += [f"{f.path}: {f.error}" for f in failed]
+    references = reference_rules([*rules, *library], failures)
+    hidden = {id(r) for r in references.building_blocks(rules)}
+    first = True
+    for rule in rules:
+        if id(rule) in hidden:
+            continue
+        compiled: CompiledRule | CompiledCorrelation
+        try:
+            compiled = compile_correlation(compiler, references.resolve(rule)) if isinstance(rule, CorrelationRule) else compiler.compile(rule)
+        except SigmaDuckError as e:
+            errors.append(f"{rule.location}: {e}")
+            continue
+        if not first:
             out.write("\n")
-        out.write(f"-- {rule.title}" + (f" ({rule.id})" if rule.id else "") + "\n")
-        if compiled.aggregation is not None:
+        first = False
+        q = compiled.query(ns.table)
+        out.write(_comment(_title(rule)))
+        if isinstance(compiled, CompiledCorrelation):
+            out.write(_comment(f"correlation: {compiled.rule.text}; one row per match"))
+            out.write(_comment(f"built on: {', '.join(_title(c.rule) for c in compiled.base)}"))
+        elif compiled.aggregation is not None:
             agg = compiled.aggregation
-            window = f", in fixed {rule.timeframe} windows from 1970-01-01 00:00 UTC" if agg.timeframe is not None else ""
-            out.write(f"-- aggregation: {agg.spec.text}{window}; one row per group\n")
+            window = f", in fixed {compiled.rule.timeframe} windows from 1970-01-01 00:00 UTC" if agg.timeframe is not None else ""
+            out.write(_comment(f"aggregation: {agg.spec.text}{window}; one row per group"))
         if compiled.missing_columns:
-            out.write("-- columns not in data (treated as no match): " + ", ".join(".".join(p) for p in sorted(compiled.missing_columns)) + "\n")
+            out.write(_comment("columns not in data (treated as no match): " + ", ".join(".".join(p) for p in sorted(compiled.missing_columns))))
         if ns.params:
             out.write(q.text() + ";\n")
             out.write("-- params: " + json.dumps(q.params(), ensure_ascii=False) + "\n")
         else:
             out.write(q.inline() + ";\n")
-    return rc
+    for error in errors:
+        print(error, file=sys.stderr)
+    return 1 if errors else 0
 
 
 def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
     mapping = _mapping(ns.mapping, ns.timestamp)
     rules, failures = load_rules(ns.rules)
+    library, library_failures = load_rules(ns.library)
+    failures += library_failures
     if ns.level:
         order = ["informational", "low", "medium", "high", "critical"]
         floor = order.index(ns.level)
-        rules = [r for r in rules if r.level in order and order.index(r.level) >= floor]
+        loaded, rules = rules, []
+        for r in loaded:  # a correlation can refer to rules of any level
+            (rules if r.level in order and order.index(r.level) >= floor else library).append(r)
     dataset = Dataset(ns.data)
     sink = open(ns.output, "w", encoding="utf-8") if ns.output else out  # noqa: SIM115
     counts: dict[str, int] = {}
 
-    def emit(rule: SigmaRule, key: str, value: Any) -> None:
+    def emit(rule: Rule, key: str, value: Any) -> None:
         if ns.format == "jsonl":
             rec = {"rule": {"id": rule.id, "title": rule.title, "level": rule.level}, key: value}
             sink.write(json.dumps(rec, default=_json_default, ensure_ascii=False) + "\n")
@@ -102,6 +137,21 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
             },
         )
 
+    def on_correlation(m: CorrelationMatch) -> None:
+        emit(
+            m.rule,
+            "correlation",
+            {
+                "condition": m.condition,
+                "group": m.group,
+                "window_start": m.window_start,
+                "window_end": m.window_end,
+                "value": m.value,
+                "event_count": m.event_count,
+                "events_by_rule": m.events_by_rule,
+            },
+        )
+
     try:
         res = hunt(
             dataset,
@@ -109,6 +159,8 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
             mapping,
             on_match=on_match,
             on_aggregate=on_aggregate,
+            on_correlation=on_correlation,
+            library=library,
             mode=ns.mode,
             batch_size=ns.batch_size,
             load_failures=failures,
@@ -125,17 +177,18 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
         for s in hits:
             out.write(f"{s.matches:>8}  {(s.rule.level or '-'):<13} {s.rule.title[:80]:<{w}}  {s.rule.id or '-'}\n")
     err = sys.stderr
-    run = res.by_status("run")
+    run, base = res.by_status("run"), res.by_status("base")
     print(
         f"[sigmaduck] {len(run)} rules run in {res.queries} queries, {res.total_matches} matches, "
-        f"{res.elapsed_s:.2f}s; skipped {len(res.by_status('skipped'))}, unsupported {len(res.by_status('unsupported'))}, "
+        f"{res.elapsed_s:.2f}s; {f'only used by correlations {len(base)}, ' if base else ''}"
+        f"skipped {len(res.by_status('skipped'))}, unsupported {len(res.by_status('unsupported'))}, "
         f"errors {len(res.by_status('error'))}, unparseable files {len(res.load_failures)}",
         file=err,
     )
     if ns.verbose:
         for s in res.statuses:
             if s.status != "run":
-                print(f"  {s.status:11s} {s.rule.source}: {s.reason}", file=err)
+                print(f"  {s.status:11s} {s.rule.location}: {s.reason}", file=err)
         for f in res.load_failures:
             print(f"  load-fail   {f.path}: {f.error}", file=err)
     return 0
@@ -160,18 +213,23 @@ def cmd_mappings(ns: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+TIMESTAMP_HELP = "column with the event time, for aggregation timeframes and correlations (overrides the mapping)"
+LIBRARY_HELP = "rule file or directory that correlation rules can refer to; its rules are not run on their own (repeatable)"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sigmaduck", description="Compile Sigma rules to DuckDB SQL and hunt over JSONL/Parquet logs.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     c = sub.add_parser("compile", help="print the SQL for one or more rules")
-    c.add_argument("rules", nargs="+", help="rule file(s)")
+    c.add_argument("rules", nargs="+", help="rule file(s); rules that a correlation refers to are not printed on their own")
     c.add_argument("--mapping", "-m", help="mapping YAML file or built-in name (see 'sigmaduck mappings')")
     c.add_argument("--data", "-d", action="append", help="compile against the schema of these files (column types, missing columns)")
     c.add_argument("--table", default="events", help="table name used in FROM (default: events)")
     c.add_argument("--keyword-field", action="append", help="column(s) searched by keyword detections")
-    c.add_argument("--timestamp", help="column with the event time, for aggregation timeframes (overrides the mapping)")
+    c.add_argument("--timestamp", help=TIMESTAMP_HELP)
+    c.add_argument("--library", "-l", action="append", default=[], help=LIBRARY_HELP)
     c.add_argument("--params", action="store_true", help="print '?' placeholders plus a JSON parameter list instead of inlined literals")
     c.set_defaults(func=cmd_compile)
 
@@ -179,13 +237,14 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--rules", "-r", action="append", required=True, help="rule file or directory (repeatable)")
     h.add_argument("--data", "-d", action="append", required=True, help="data file or glob, .parquet / .jsonl / .ndjson / .json (repeatable)")
     h.add_argument("--mapping", "-m", help="mapping YAML file or built-in name")
-    h.add_argument("--timestamp", help="column with the event time, for aggregation timeframes (overrides the mapping)")
+    h.add_argument("--timestamp", help=TIMESTAMP_HELP)
+    h.add_argument("--library", "-l", action="append", default=[], help=LIBRARY_HELP)
     h.add_argument(
         "--format",
         "-f",
         choices=["jsonl", "table", "none"],
         default="jsonl",
-        help="jsonl: one line per (event, rule) match, or per group for aggregation rules; table: match counts per rule",
+        help="jsonl: one line per (event, rule) match, per group for aggregation rules, per match of a correlation rule; table: match counts per rule",
     )
     h.add_argument("--output", "-o", help="write JSONL matches to this file instead of stdout")
     h.add_argument("--mode", choices=["batch", "per-rule"], default="batch", help="batch: many rules per table scan (default); per-rule: one query per rule")
@@ -195,7 +254,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="batch mode: mix log sources in one scan and check each rule's log-source condition separately (slower; for comparison)",
     )
-    h.add_argument("--level", choices=["informational", "low", "medium", "high", "critical"], help="only run rules at or above this level")
+    h.add_argument(
+        "--level",
+        choices=["informational", "low", "medium", "high", "critical"],
+        help="only run rules at or above this level (correlations can refer to others)",
+    )
     h.add_argument("--verbose", "-v", action="store_true", help="list skipped/unsupported rules on stderr")
     h.set_defaults(func=cmd_hunt)
 

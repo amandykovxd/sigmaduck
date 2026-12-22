@@ -571,9 +571,14 @@ def test_library_rules_are_only_used_by_correlations(tmp_path: Path) -> None:
     assert [s.rule.title for s in res.statuses] == ["top"] and matches == [] and found == ["top"]
 
 
-def test_a_correlation_in_the_library_hides_its_rules_too(tmp_path: Path) -> None:
-    res, matches, _ = run_all(tmp_path, RULES, library=correlation(TWO_A).removeprefix("---\n"))
-    assert [s.status for s in res.statuses] == ["base", "run", "run"] and "Rule a" not in matches
+def test_only_correlations_that_are_asked_for_hide_rules(tmp_path: Path) -> None:
+    inner = correlation(TWO_A, "inner").removeprefix("---\n")
+    res, matches, _ = run_all(tmp_path, RULES, library=inner)
+    assert [s.status for s in res.statuses] == ["run", "run", "run"] and matches.count("Rule a") == 2
+    # Rule a is behind "inner", which is not in the rules either but is used by one of them
+    top = correlation("type: event_count, rules: [inner], timespan: 1m, condition: {gte: 1}")
+    res, matches, found = run_all(tmp_path, RULES + top, library=inner)
+    assert [s.status for s in res.statuses] == ["base", "run", "run", "run"] and "Rule a" not in matches and found == ["top"]
 
 
 def test_a_rule_that_could_not_be_loaded(tmp_path: Path) -> None:

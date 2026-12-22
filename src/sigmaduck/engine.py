@@ -153,6 +153,12 @@ def load_rules(paths: Iterable[str | Path]) -> tuple[list[Rule], list[RuleLoadFa
     return rules, failures
 
 
+def reference_rules(rules: Iterable[Rule], failures: Iterable[RuleLoadFailure] = ()) -> RuleSet:
+    """The rules that correlations can refer to. A reference to one of the ``failures``
+    of :func:`load_rules` is an error that says why the rule could not be loaded."""
+    return RuleSet(rules, {name: f.error for f in failures for name in f.names})
+
+
 @dataclass
 class RuleStatus:
     rule: Rule
@@ -357,8 +363,8 @@ def hunt(
     rule's ``matches`` count is events, groups or correlation matches, respectively.
 
     Correlations can refer to rules in ``rules`` and in ``library``; those in ``library``
-    are not run on their own. Neither is a rule that a correlation refers to, unless the
-    correlation says ``generate: true``: its status is ``base``.
+    are not run on their own. Neither is a rule in ``rules`` that one of its correlations
+    refers to, unless the correlation says ``generate: true``: its status is ``base``.
 
     ``mode="batch"`` evaluates up to ``batch_size`` rules per table scan;
     ``mode="per-rule"`` issues one query per rule (useful for comparison/benchmarks).
@@ -373,11 +379,10 @@ def hunt(
     if mode not in ("batch", "per-rule"):
         raise ValueError(f"unknown mode {mode!r}")
     t0 = time.perf_counter()
-    known = list({id(r): r for r in (*rules, *library)}.values())
-    references = RuleSet(known, {name: f.error for f in load_failures for name in f.names})
+    references = reference_rules([*rules, *library], load_failures)
     runnable, statuses = compile_for_dataset(rules, dataset, mapping, references)
     status_of = {id(s.rule): s for s in statuses}
-    for r in references.building_blocks(known):
+    for r in references.building_blocks(rules):
         st = status_of.get(id(r))
         if st is not None and st.status == "run":
             st.status, st.reason = "base", "only used by correlation rules"

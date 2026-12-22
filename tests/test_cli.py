@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from sigmaduck.cli import main
@@ -131,6 +132,130 @@ def test_hunt_verbose_lists_skipped(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert rc == 0
     assert "skipped" in err and "no mapping for log source product=linux" in err
     assert "load-fail" in err
+
+
+FAILED = """\
+title: Failed Logon
+id: 11111111-1111-4111-8111-111111111111
+name: failed_logon
+level: low
+logsource: {product: windows, service: security}
+detection:
+  selection: {EventID: 4625}
+  condition: selection
+"""
+MANY_FAILED = """\
+title: Many Failed Logons
+level: high
+correlation:
+  type: event_count
+  rules: [failed_logon]
+  group-by: [IpAddress, TargetUserName]
+  timespan: 1m
+  condition: {gte: 3}
+"""
+
+
+@pytest.fixture
+def one_file(tmp_path: Path) -> str:
+    p = tmp_path / "many_failed.yml"
+    p.write_text(f"{FAILED}---\n{MANY_FAILED}", encoding="utf-8")
+    return str(p)
+
+
+@pytest.fixture
+def two_files(tmp_path: Path) -> tuple[str, str]:
+    (tmp_path / "base").mkdir()
+    for path, text in (("base/failed.yml", FAILED), ("many.yml", MANY_FAILED.replace("failed_logon", "11111111-1111-4111-8111-111111111111"))):
+        (tmp_path / path).write_text(text, encoding="utf-8")
+    return str(tmp_path / "base"), str(tmp_path / "many.yml")
+
+
+def test_compile_correlation(one_file: str) -> None:
+    rc, out = run("compile", "-m", "windows", one_file)
+    assert rc == 0
+    assert out.splitlines()[:4] == [
+        "-- Many Failed Logons",
+        "-- correlation: event_count >= 3 by IpAddress, TargetUserName within 1m; one row per match",
+        "-- built on: Failed Logon (11111111-1111-4111-8111-111111111111)",
+        "WITH hits AS (",
+    ]
+    assert out.count(";\n") == 1  # only used by the correlation: no query of its own
+    rc, out = run("compile", "-m", "windows", "-d", str(DATA), "--params", one_file)
+    assert rc == 0 and json.loads(out.split("-- params: ", 1)[1]) == ["Security", 4625, 3, 60]
+
+
+def test_compile_correlation_with_rules_in_other_files(two_files: tuple[str, str], capsys: pytest.CaptureFixture[str]) -> None:
+    base, many = two_files
+    expected = run("compile", "-m", "windows", many, base)
+    assert expected[0] == 0 and expected[1].startswith("-- Many Failed Logons\n") and expected[1].count(";\n") == 1
+    assert run("compile", "-m", "windows", many, "--library", base) == expected
+    rc, out = run("compile", "-m", "windows", base, many + "x", many, "--library", many)  # a missing file does not stop the others
+    assert rc == 1 and out == expected[1] and "many.ymlx' does not exist" in capsys.readouterr().err
+    rc, out = run("compile", "-m", "windows", many)
+    assert rc == 1 and out == ""
+    assert "the rule '11111111-1111-4111-8111-111111111111' it refers to is not among the loaded rules" in capsys.readouterr().err
+
+
+def test_compile_generate_prints_the_rules_too(tmp_path: Path) -> None:
+    p = tmp_path / "r.yml"
+    p.write_text(f"{FAILED}---\ngenerate: true\n{MANY_FAILED}", encoding="utf-8")
+    rc, out = run("compile", "-m", "windows", str(p))
+    assert rc == 0 and [line for line in out.splitlines() if line.startswith("-- ") and "Logon" in line][:2] == [
+        "-- Failed Logon (11111111-1111-4111-8111-111111111111)",
+        "-- Many Failed Logons",
+    ]
+
+
+@pytest.mark.parametrize("newline", ["\\n", "\\r", "\\u2028", "\\x85"])
+def test_text_of_a_rule_stays_in_the_comment(tmp_path: Path, newline: str) -> None:
+    evil = f'"x{newline}DROP TABLE events; --"'
+    legacy = f"title: {evil}\nid: {evil}\ndetection:\n  s: {{EventID: 1}}\n  condition: 's | count(EventID) by EventID > 0'\n"
+    base = f"title: {evil}\nname: b\ndetection:\n  s: {{EventID: 1}}\n  condition: s\n"
+    top = f"title: {evil}\ncorrelation: {{type: event_count, rules: [b], group-by: [{evil}], timespan: 1m, condition: {{gte: 1}}}}\n"
+    (tmp_path / "r.yml").write_text("---\n".join([legacy, base, top]), encoding="utf-8")
+    rc, out = run("compile", "--timestamp", "ts", "-d", str(DATA), str(tmp_path / "r.yml"))
+    assert rc == 0
+    con = duckdb.connect()
+    con.execute("CREATE TABLE events AS SELECT 1 AS EventID, TIMESTAMP '2026-12-01' AS ts")
+    con.execute(out)
+    assert con.execute("SELECT count(*) FROM events").fetchone() == (1,)
+
+
+def test_hunt_correlation(one_file: str, capsys: pytest.CaptureFixture[str]) -> None:
+    rc, out = run("hunt", "-r", one_file, "-d", str(DATA), "-m", "windows", "-v")
+    assert rc == 0
+    assert [json.loads(line) for line in out.splitlines()] == [
+        {
+            "rule": {"id": None, "title": "Many Failed Logons", "level": "high"},
+            "correlation": {
+                "condition": "event_count >= 3 by IpAddress, TargetUserName within 1m",
+                "group": {"IpAddress": "10.20.4.17", "TargetUserName": "j.doe"},
+                "window_start": "2026-12-01T08:59:10",
+                "window_end": "2026-12-01T08:59:31",
+                "value": 3,
+                "event_count": 3,
+                "events_by_rule": {"failed_logon": 3},
+            },
+        }
+    ]
+    err = capsys.readouterr().err
+    assert "1 rules run in 1 queries, 1 matches" in err and "only used by correlations 1, skipped 0" in err
+    assert f"base        {one_file} (document 1): only used by correlation rules" in err
+    rc, out = run("hunt", "-r", one_file, "-d", str(DATA), "-m", "windows", "-f", "table")
+    assert [line.split()[:2] for line in out.splitlines()] == [["matches", "level"], ["1", "high"]]
+
+
+def test_hunt_library_and_level(two_files: tuple[str, str], one_file: str, capsys: pytest.CaptureFixture[str]) -> None:
+    base, many = two_files
+    expected = run("hunt", "-r", many, "-r", base, "-d", str(DATA), "-m", "windows")[1]
+    assert expected.count("\n") == 1 and "only used by correlations 1," in capsys.readouterr().err
+    assert run("hunt", "-r", many, "-l", base, "-d", str(DATA), "-m", "windows") == (0, expected)
+    assert "only used" not in capsys.readouterr().err
+    # the rule it refers to has a lower level, but can still be used
+    assert run("hunt", "-r", many, "-r", base, "-d", str(DATA), "-m", "windows", "--level", "high") == (0, expected)
+    rc, out = run("hunt", "-r", many, "-d", str(DATA), "-m", "windows")
+    assert rc == 0 and out == "" and "errors 1" in capsys.readouterr().err
 
 
 def test_hunt_bad_data_is_error_exit_2(capsys: pytest.CaptureFixture[str]) -> None:
