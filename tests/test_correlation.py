@@ -224,6 +224,12 @@ def test_every_operator(tmp_path: Path, condition: str, expected: list[Row]) -> 
     assert rows(find(tmp_path, rule, events(0, 1, 2, 3, 8))) == expected
 
 
+def test_a_full_window_has_the_event_exactly_one_timespan_later(tmp_path: Path) -> None:
+    rule = RULES + correlation("type: event_count, rules: [a], timespan: 1m, condition: {lt: 2}")
+    assert find(tmp_path, rule, events(0, 60)) == []
+    assert rows(find(tmp_path, rule, events(0, 60.000001))) == [(0, 0, (), 1, 1), (60.000001, 60.000001, (), 1, 1)]
+
+
 def test_a_window_without_events_is_not_found(tmp_path: Path) -> None:
     # "At most 0 values" needs an event without the value; there is no window around nothing
     rule = RULES + correlation("type: value_count, rules: [a], timespan: 5s, condition: {field: User, lt: 1}")
@@ -276,6 +282,8 @@ def test_ordered_one_event_is_not_two_steps(tmp_path: Path) -> None:
 def test_ordered_match_is_from_the_first_to_the_last_step(tmp_path: Path) -> None:
     # The first event is more than a minute before the b, and nothing after the b belongs to it
     assert rows(find(tmp_path, ORDERED, [event(0, "a"), event(50, "a"), event(70, "b"), event(71, "a")])) == [(50, 70, (), 2, 2)]
+    # Neither does a b before the first a
+    assert rows(find(tmp_path, ORDERED, [event(0, "b"), event(10, "a"), event(20, "b")])) == [(10, 20, (), 2, 2)]
     # Two chains with the same end are one match
     assert rows(find(tmp_path, ORDERED, [event(0, "a"), event(50, "a"), event(55, "b")])) == [(0, 55, (), 2, 3)]
 
@@ -297,11 +305,13 @@ def test_alias_for_fields_with_different_names(tmp_path: Path) -> None:
 
 def test_an_event_can_be_in_two_groups_through_an_alias(tmp_path: Path) -> None:
     body = "type: event_count, rules: [a, b], group-by: [ip], timespan: 1m, aliases: {ip: {a: Source, b: Destination}}, condition: {gte: 1}"
-    got = find(tmp_path, RULES + correlation(body), [event(0, "ab", Source="x", Destination="y"), event(1, "ab", Source="z", Destination="z")])
+    addresses = [("x", "y"), ("z", "z"), (None, "w")]
+    got = find(tmp_path, RULES + correlation(body), [event(i, "ab", Source=s, Destination=d) for i, (s, d) in enumerate(addresses)])
     assert [(m.group["ip"], m.event_count, m.events_by_rule) for m in got] == [
         ("x", 1, {"a": 1, "b": 0}),
         ("y", 1, {"a": 0, "b": 1}),
         ("z", 1, {"a": 1, "b": 1}),
+        ("w", 1, {"a": 0, "b": 1}),
     ]
 
 
@@ -344,6 +354,13 @@ def test_group_by_field_in_another_column_for_each_log_source(tmp_path: Path) ->
     assert rows(find(tmp_path, rule, data, LOGSOURCES)) == [(0, 1, ("x.exe",), 2, 2)]
 
 
+def test_an_event_of_two_log_sources_has_the_fields_of_the_first(tmp_path: Path) -> None:
+    entries = [{"name": flag, "conditions": {flag: 1}, "fields": {"User": column}} for flag, column in (("p", "Subject"), ("q", "Target"))]
+    rule = RULES + correlation("type: event_count, rules: [a], group-by: [User], timespan: 1m, condition: {gte: 1}")
+    data = [event(0, p=1, q=1, Subject="x", Target="y"), event(1, p=0, q=1, Subject="x", Target="y")]
+    assert rows(find(tmp_path, rule, data, parse_mapping({"timestamp": "ts", "logsources": entries}))) == [(0, 0, ("x",), 1, 1), (1, 1, ("y",), 1, 1)]
+
+
 # --- correlations of correlations ---------------------------------------------------------
 
 BRUTE_FORCE = (
@@ -380,6 +397,24 @@ def test_event_count_counts_matches_of_a_nested_correlation(tmp_path: Path) -> N
     assert rows(find(tmp_path, rule % "", data)) == [(2, 102, (), 3, 3)]
 
 
+def test_event_count_counts_a_match_once(tmp_path: Path) -> None:
+    one = correlation("type: event_count, rules: [a], timespan: 10s, condition: {gte: %d}", "one")
+    two = correlation("type: event_count, rules: [b], timespan: 10s, condition: {gte: 1}", "two")
+    top = correlation("type: event_count, rules: [%s], timespan: 1m, condition: {gte: %d}")
+    # Two events at the time when the condition first holds are one match
+    assert rows(find(tmp_path, RULES + one % 2 + top % ("one", 1), events(0, 0))) == [(0, 0, (), 1, 1)]
+    # Matches of two correlations are different, and a match is not the same as its event
+    assert rows(find(tmp_path, RULES + one % 1 + two + top % ("one, two", 2), [event(0, "a"), event(5, "b")])) == [(0, 5, (), 2, 2)]
+    assert rows(find(tmp_path, RULES + one % 1 + top % ("one, a", 2), events(0))) == [(0, 0, (), 2, 2)]
+
+
+def test_a_sequence_can_start_as_long_as_the_nested_correlation_holds(tmp_path: Path) -> None:
+    # It holds at 5, 10 and 15, and only the last of these is close enough to the b
+    inner = correlation("type: event_count, rules: [a], timespan: 10s, condition: {gte: 2}", "inner")
+    rule = RULES + inner + correlation("type: temporal_ordered, rules: [inner, b], timespan: 3s")
+    assert rows(find(tmp_path, rule, [*events(0, 5, 10, 15), event(17, "b")])) == [(15, 17, (), 2, 2)]
+
+
 def test_matches_of_matches_of_matches(tmp_path: Path) -> None:
     rule = (
         RULES
@@ -401,9 +436,20 @@ def test_group_by_of_a_nested_correlation(tmp_path: Path) -> None:
     assert rows(find(tmp_path, rule, data)) == [(5, 5, ("x", "h2"), 1, 1)]
 
 
-def test_nested_correlation_that_cannot_match(tmp_path: Path) -> None:
-    inner = correlation("type: temporal, rules: [a, b], timespan: 10s", "inner")
-    rule = RULES + inner + correlation("type: event_count, rules: [inner, c], timespan: 1m, condition: {gte: 1}")
+def test_nested_events_of_a_log_source_without_the_group_by_field(tmp_path: Path) -> None:
+    # In events with ID 4688 the image is in NewProcessName, which this data does not have
+    process = PROCESS.replace("Image|endswith: '.exe'", "User: x")
+    inner = correlation("type: event_count, rules: [process], timespan: 10s, condition: {gte: 1}", "inner")
+    rule = process + inner + correlation("type: event_count, rules: [inner], group-by: [Image], timespan: 10s, condition: {gte: 1}")
+    data = [{"ts": at(t), "EventID": i, "User": "x", "Image": "x.exe"} for t, i in ((0, 1), (60, 4688))]
+    assert rows(find(tmp_path, rule, data, LOGSOURCES)) == [(0, 0, ("x.exe",), 1, 1)]
+
+
+@pytest.mark.parametrize("rules", ["a, b", "lower, b"])
+def test_nested_correlation_that_cannot_match(tmp_path: Path, rules: str) -> None:
+    lower = correlation("type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}", "lower")
+    inner = correlation(f"type: temporal, rules: [{rules}], timespan: 10s", "inner")
+    rule = RULES + lower + inner + correlation("type: event_count, rules: [inner, c], timespan: 1m, condition: {gte: 1}")
     data = [{"ts": at(0), "a": 1, "c": 0}, {"ts": at(1), "a": 0, "c": 1}]  # no column b
     got = find(tmp_path, rule, data)
     assert rows(got) == [(1, 1, (), 1, 1)] and got[0].events_by_rule == {"inner": 0, "c": 1}
@@ -524,6 +570,14 @@ def test_fields_that_the_data_does_not_have(tmp_path: Path, body: str, runs: boo
     rules = "title: Rule z\nname: z\ndetection:\n  s: {z: 1}\n  condition: s\n---\n" + RULES + correlation(f"{body}, timespan: 1m")
     state, _, columns = status(tmp_path, rules, events(0, 1, Host="h"))
     assert (state, columns) == ("run" if runs else "skipped", missing)
+
+
+def test_group_by_field_that_the_data_does_not_have_above_nested_correlations(tmp_path: Path) -> None:
+    lower = correlation("type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}", "lower")
+    inner = correlation("type: temporal, rules: [lower], timespan: 10s", "inner")
+    top = correlation("type: temporal, rules: [inner], %s timespan: 1m")
+    assert rows(find(tmp_path, RULES + lower + inner + top % "", events(0, 1))) == [(0, 1, (), 1, 2)]
+    assert find(tmp_path, RULES + lower + inner + top % "group-by: [Host],", events(0, 1)) == []
 
 
 def test_references_that_do_not_resolve(tmp_path: Path) -> None:
