@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .compiler import HIT_COLUMN, TIME_RANGE, CompiledRule, Compiler, SourcePart, _and, _as_text, _or, _parenthesized, render
+from .compiler import HIT_COLUMN, TIME_RANGE, CompiledRule, Compiler, SourcePart, _and, _as_text, _or, _parenthesized, odd_values, render
 from .correlation import METRIC_TYPES, OPERATORS, CorrelationRule, CountCondition, ResolvedCorrelation, count_range
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import ColumnPath
@@ -142,6 +142,14 @@ class CompiledCorrelation:
 def compile_correlation(compiler: Compiler, tree: ResolvedCorrelation) -> CompiledCorrelation:
     """Compile a correlation, resolved by :meth:`RuleSet.resolve`, for the mapping and
     data of ``compiler``. Raises the same exceptions as :meth:`Compiler.compile`."""
+    rule = tree.rule
+    with odd_values(rule.title, rule.id, rule.level):
+        for name in (*rule.group_by, *rule.rules):
+            quote_ident(name)  # it is the name of a column of the result
+        return _compile(compiler, tree)
+
+
+def _compile(compiler: Compiler, tree: ResolvedCorrelation) -> CompiledCorrelation:
     out = CompiledCorrelation(tree.rule)
     rules = tree.base_rules()
     for r in rules:

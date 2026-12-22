@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -493,6 +494,20 @@ def _timestamp_expr(col: str, ctype: str) -> SQL:
     raise MappingError(f"timestamp column {col} has type {ctype}; expected TIMESTAMP, DATE or ISO 8601 text")
 
 
+@contextmanager
+def odd_values(*output: str | None) -> Iterator[None]:
+    """Makes what Python raises for an odd value an error of the rule that has it:
+    ``ValueError`` for text that is not valid Unicode, a name that SQL cannot quote or a
+    number with thousands of digits, ``RecursionError`` for hundreds of nested
+    parentheses. ``output`` is text of the rule that is not in the SQL, but in the output."""
+    try:
+        for text in output:
+            check_bindable(text)
+        yield
+    except (ValueError, RecursionError) as e:
+        raise RuleParseError(str(e)) from e
+
+
 class Compiler:
     def __init__(
         self,
@@ -512,14 +527,20 @@ class Compiler:
     # -- public ----------------------------------------------------------------------
 
     def compile(self, rule: SigmaRule) -> CompiledRule:
+        with odd_values(rule.title, rule.id, rule.level):
+            return self._compile(rule)
+
+    def _compile(self, rule: SigmaRule) -> CompiledRule:
         idents = list(rule.detections)
         conds = [parse_rule_condition(c, idents) for c in rule.conditions]
         aggs = [c.aggregation for c in conds if c.aggregation is not None]
         if aggs and len(conds) > 1:
             raise UnsupportedFeature("aggregation-in-condition-list")
         spec = aggs[0] if aggs else None
-        if spec is not None:
-            check_bindable(spec.value)  # bound later, by the aggregation query, not here
+        if spec is not None:  # only used later, by the aggregation query
+            check_bindable(spec.value)
+            if spec.group_by is not None:
+                quote_ident(spec.group_by)
         sources = self.mapping.sources_for(rule.logsource)
         if not sources:
             raise LogSourceNotMapped(f"no mapping for log source {rule.logsource} in mapping {self.mapping.name!r}")

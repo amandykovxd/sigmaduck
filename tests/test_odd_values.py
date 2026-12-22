@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 import yaml
 
+from sigmaduck import IDENTITY, load_rules_text
 from sigmaduck.cli import main
-from sigmaduck.mapping import load_mapping
+from sigmaduck.engine import Dataset, hunt
+from sigmaduck.mapping import FieldMapping, load_mapping, parse_mapping
 from sigmaduck.rule import YamlLoader
 
 from .conftest import MatchFn, rule_yaml
@@ -117,3 +119,88 @@ correlation:
     assert both["correlation"]["group"] == {f"g{EMOJI}": "bob"}
     assert both["correlation"]["events_by_rule"] == {f"n{EMOJI}": 1, "two": 1}
     assert cli(tmp_path, "compile", event, rule, "--timestamp", "ts")[0] == f"-- both {EMOJI}"
+
+
+# --- values that no rule can use -----------------------------------------------------------
+
+HALF = r"\ud83d"
+DIGITS = "9" * 5000
+SURROGATE = "text contains the lone surrogate U+D83D, which is only one half of a character"
+EVENT = {"c": "whoami", "n": 1, "a\0b": "x", "ts": "2026-12-01 09:00:00"}
+
+
+def statuses(ds: Dataset, rules: str, mapping: FieldMapping = IDENTITY) -> dict[str, tuple[str, str]]:
+    """``{title: (status, reason)}`` of a hunt with ``rules`` and a good rule, which must
+    have its match in every mode."""
+    loaded = [*load_rules_text(rules), *load_rules_text(GOOD)]
+    results = [hunt(ds, loaded, mapping, **mode) for mode in ({}, {"prefilter": False}, {"mode": "per-rule"})]  # type: ignore[arg-type]
+    assert [r.statuses[-1].matches for r in results] == [1, 1, 1]
+    found = [{s.rule.title: (s.status, s.reason) for s in r.statuses} for r in results]
+    assert found[0] == found[1] == found[2]
+    return found[0]
+
+
+@pytest.mark.parametrize(
+    ("detection", "reason"),
+    [
+        # half of an escaped character
+        *((f's: {{"c{m}": "-a{HALF}"}}\ncondition: s', SURROGATE) for m in ("", "|contains|all", "|cased", "|neq", "|windash", "|re", "|re|i")),
+        *((f's: {{"c{m}": "a{HALF}"}}\ncondition: s', "surrogates not allowed") for m in ("|base64", "|windash|base64", "|base64offset|contains")),
+        *((f's: {{"c|{m}|base64": "a{HALF}"}}\ncondition: s', "surrogates not allowed") for m in ("wide", "utf16le", "utf16be", "utf16")),
+        ("s: {c|expand: '%half%'}\ncondition: s", SURROGATE),
+        ("s: {c|expand|base64: '%half%'}\ncondition: s", "surrogates not allowed"),
+        (f's: ["{HALF}"]\ncondition: s', SURROGATE),
+        (f's: {{"c|cidr": "{HALF}"}}\ncondition: s', "invalid CIDR"),
+        (f's: {{"n|gt": "{HALF}"}}\ncondition: s', "|gt needs a number"),
+        (f's: {{n: 1}}\ncondition: "s{HALF}"', "invalid identifier"),
+        # numbers with more digits than Python converts
+        (f"s: {{n: '{DIGITS}'}}\ncondition: s", "4300 digits"),
+        (f"s: {{n|lt: '{DIGITS}'}}\ncondition: s", "4300 digits"),
+        (f"s: {{ts|year: '{DIGITS}'}}\ncondition: s", "4300 digits"),
+        (f"s: {{n: 1}}\ncondition: {DIGITS} of s*", "4300 digits"),
+        (f"s: {{n: 1}}\ncondition: s | count() > {DIGITS}", "4300 digits"),
+        ("s: {n: 1}\ncondition: \u00b2 of s*", "invalid literal for int()"),  # a digit, but not a number: superscript 2
+        # names that SQL cannot quote
+        ('s: {"a\\0b": x}\ncondition: s', "NUL byte"),
+        ('s: {"a\\0b|exists": true}\ncondition: s', "NUL byte"),
+        ('s: {"c|fieldref": "a\\0b"}\ncondition: s', "NUL byte"),
+        ('s: {n: 1}\ncondition: "s | count() by a\\0b > 0"', "NUL byte"),
+        ('s: {n: 1}\ncondition: "s | count(a\\0b) > 0"', "NUL byte"),
+        ('s: {n: 1}\ncondition: "s | count() by mapped\\0 > 0"', "NUL byte"),
+        ("s: {n: 1}\ncondition: " + "(" * 1000 + "s" + ")" * 1000, "maximum recursion depth"),
+    ],
+)
+def test_an_error_of_that_rule(tmp_path: Path, detection: str, reason: str) -> None:
+    (tmp_path / "events.jsonl").write_text(json.dumps(EVENT) + "\n", encoding="utf-8")
+    mapping = parse_mapping({"name": "m", "placeholders": {"half": "a\ud83d"}, "fields": {"mapped\0": "c"}, "keyword_fields": ["c"]})
+    status, why = statuses(Dataset([str(tmp_path / "events.jsonl")]), rule_yaml(detection), mapping)["test"]
+    assert status == "error"
+    assert reason in why
+
+
+def correlation(spec: str, title: str = "t", name: str = "base") -> str:
+    base = f'title: base\nname: "{name}"\ndetection: {{s: {{n: 1}}, condition: s}}\n'
+    return base + f'---\ntitle: "{title}"\ncorrelation: {{{spec}, timespan: 5m}}\n'
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        rule_yaml("s: {n: 1}\ncondition: s").replace("title: test", f'title: "{HALF}"'),
+        *(f'{key}: "{HALF}"\n' + rule_yaml("s: {n: 1}\ncondition: s") for key in ("id", "level")),
+        rule_yaml(f's: {{"{HALF}": x}}\ncondition: s'),
+        rule_yaml(f's: {{"c|fieldref": "{HALF}"}}\ncondition: s'),
+        rule_yaml('s: {"c|fieldref": ""}\ncondition: s'),
+        correlation("type: event_count, rules: [base], condition: {gte: 1}", title=HALF),
+        correlation(f'type: temporal, rules: ["{HALF}"]', name=HALF),
+        correlation(f'type: event_count, rules: [base], condition: {{gte: 1}}, group-by: ["{HALF}"], aliases: {{"{HALF}": {{base: c}}}}'),
+        correlation(f'type: value_count, rules: [base], condition: {{gte: 1, field: "{HALF}"}}'),
+    ],
+)
+def test_text_that_cannot_be_printed(tmp_path: Path, capsys: pytest.CaptureFixture[str], rule: str) -> None:
+    """Titles and names are in the output, and in the SQL that `compile` prints."""
+    lines = cli(tmp_path, "hunt", EVENT, rule, "--timestamp", "ts")
+    assert [json.loads(line)["rule"]["title"] for line in lines] == ["good"]
+    lines = cli(tmp_path, "compile", EVENT, rule, "--timestamp", "ts")
+    assert lines[0] == "-- good"
+    assert "bad.yml" in capsys.readouterr().err

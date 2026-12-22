@@ -114,6 +114,7 @@ def quote_ident(name: str) -> str:
         raise ValueError("identifier contains a NUL byte")
     if name == "":
         raise ValueError("empty identifier")
+    check_bindable(name)
     return '"' + name.replace('"', '""') + '"'
 
 
