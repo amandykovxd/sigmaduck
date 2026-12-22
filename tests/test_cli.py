@@ -86,10 +86,10 @@ def test_hunt_jsonl(capsys: pytest.CaptureFixture[str]) -> None:
     rc, out = run("hunt", "-r", str(RULES), "-d", str(DATA), "-m", "windows")
     assert rc == 0
     lines = [json.loads(line) for line in out.splitlines()]
-    assert len(lines) == 10
+    assert len(lines) == 11
     assert {"rule", "event"} == set(lines[0])
     # one line per group for the aggregation rule, after the event matches
-    assert lines[-1] == {
+    assert lines[-2] == {
         "rule": {"id": "6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e07", "title": "Failed Logons For Many Accounts From One Source", "level": "medium"},
         "aggregation": {
             "condition": "count(TargetUserName) by IpAddress > 3",
@@ -100,9 +100,12 @@ def test_hunt_jsonl(capsys: pytest.CaptureFixture[str]) -> None:
             "event_count": 5,
         },
     }
+    # then the matches of the correlation rule
+    assert lines[-1]["rule"]["title"] == "Password Spraying Followed By A Logon"
+    assert lines[-1]["correlation"]["group"] == {"IpAddress": "10.20.4.99"}
     # one scan per log source (process_creation, network_connection, registry_set),
-    # plus one query for the aggregation rule
-    assert "7 rules run in 4 queries, 10 matches" in capsys.readouterr().err
+    # plus one query for the aggregation rule and one for the correlation rule
+    assert "8 rules run in 5 queries, 11 matches" in capsys.readouterr().err
 
 
 def test_hunt_no_prefilter_same_matches(capsys: pytest.CaptureFixture[str]) -> None:
@@ -111,7 +114,7 @@ def test_hunt_no_prefilter_same_matches(capsys: pytest.CaptureFixture[str]) -> N
     rc, out_np = run("hunt", "-r", str(RULES), "-d", str(DATA), "-m", "windows", "--no-prefilter")
     assert rc == 0
     assert sorted(out.splitlines()) == sorted(out_np.splitlines())
-    assert "7 rules run in 2 queries, 10 matches" in capsys.readouterr().err
+    assert "8 rules run in 3 queries, 11 matches" in capsys.readouterr().err
 
 
 def test_hunt_table_output_file_and_level(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

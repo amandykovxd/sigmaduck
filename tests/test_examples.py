@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 
 from sigmaduck import load_mapping
-from sigmaduck.engine import AggregateMatch, Dataset, Match, hunt, load_rules
+from sigmaduck.engine import AggregateMatch, CorrelationMatch, Dataset, Match, hunt, load_rules
 
 from .conftest import EXAMPLES
 
@@ -24,6 +24,22 @@ EXPECTED = {
 EXPECTED_GROUPS = {
     "Failed Logons For Many Accounts From One Source": [(dt.datetime(2026, 12, 1, 9, 40), {"IpAddress": "10.20.4.99"}, 4, 5)],
 }
+# Correlation rule: (window start and end, group, rules, events, events per rule). At
+# 09:41:40.250 the fourth account is tried, which is password spraying, and this still
+# holds at 09:42:15; the logon follows at 09:43:02.700.
+EXPECTED_CORRELATIONS = {
+    "Password Spraying Followed By A Logon": [
+        (
+            dt.datetime(2026, 12, 1, 9, 41, 40, 250_000),
+            dt.datetime(2026, 12, 1, 9, 43, 2, 700_000),
+            {"IpAddress": "10.20.4.99"},
+            2,
+            3,
+            {"password_spraying": 2, "network_logon": 1},
+        )
+    ],
+}
+ONLY_FOR_CORRELATIONS = {"Failed Logon", "Network Logon", "Password Spraying"}
 
 
 def test_example_hunt() -> None:
@@ -31,6 +47,7 @@ def test_example_hunt() -> None:
     assert not failures
     got: dict[str, list[int]] = {}
     groups: dict[str, list[tuple[object, ...]]] = {}
+    correlations: dict[str, list[tuple[object, ...]]] = {}
 
     def on_match(m: Match) -> None:
         got.setdefault(m.rule.title, []).append(m.event["RecordId"])
@@ -39,11 +56,17 @@ def test_example_hunt() -> None:
         assert m.window_end - m.window_start == dt.timedelta(minutes=5)
         groups.setdefault(m.rule.title, []).append((m.window_start, m.group, m.value, m.event_count))
 
+    def on_correlation(m: CorrelationMatch) -> None:
+        correlations.setdefault(m.rule.title, []).append((m.window_start, m.window_end, m.group, m.value, m.event_count, m.events_by_rule))
+
     for mode, prefilter in (("batch", True), ("batch", False), ("per-rule", False)):
         got.clear()
         groups.clear()
+        correlations.clear()
         ds = Dataset([str(EXAMPLES / "data" / "events.jsonl")])
-        res = hunt(ds, rules, load_mapping("windows"), on_match=on_match, on_aggregate=on_aggregate, mode=mode, prefilter=prefilter)
+        mapping = load_mapping("windows")
+        res = hunt(ds, rules, mapping, on_match=on_match, on_aggregate=on_aggregate, on_correlation=on_correlation, mode=mode, prefilter=prefilter)
         assert {k: sorted(v) for k, v in got.items()} == EXPECTED
         assert groups == EXPECTED_GROUPS
-        assert all(s.status == "run" for s in res.statuses)
+        assert correlations == EXPECTED_CORRELATIONS
+        assert {s.rule.title: s.status for s in res.statuses if s.status != "run"} == dict.fromkeys(ONLY_FOR_CORRELATIONS, "base")

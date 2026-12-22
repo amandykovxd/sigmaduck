@@ -160,6 +160,8 @@ for t, user in [
 # From 10.20.4.17, one user mistyping their password three times.
 for t in ("08:59:10.000", "08:59:20.000", "08:59:31.000"):
     ev(Channel="Security", EventID=4625, TimeCreated=f"2026-12-01 {t}", TargetUserName="j.doe", LogonType=3, IpAddress="10.20.4.17")
+# Then a logon from 10.20.4.99 to one of the four accounts: its password was guessed.
+ev(Channel="Security", EventID=4624, TimeCreated="2026-12-01 09:43:02.700", TargetUserName="c.lee", LogonType=3, IpAddress="10.20.4.99")
 
 out = Path(__file__).with_name("events.jsonl")
 out.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in E), encoding="utf-8")
