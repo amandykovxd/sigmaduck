@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 import duckdb
@@ -10,6 +11,7 @@ import pytest
 
 from sigmaduck import SigmaDuckError, load_mapping, load_rule_text
 from sigmaduck.engine import Dataset, Match, compile_for_dataset, detect_format, hunt, load_rules
+from sigmaduck.sql import literal
 
 from .conftest import rule_yaml
 
@@ -279,3 +281,18 @@ def test_from_relation() -> None:
     ds = Dataset.from_relation(con, "t")
     res = hunt(ds, [load_rule_text(rule_yaml("s:\n  Image|endswith: cmd.exe\ncondition: s"))])
     assert res.total_matches == 1
+
+
+def test_timestamptz_columns_are_hunted_as_utc(tmp_path: Path) -> None:
+    # 14:00 at +05:00 is 09:00 UTC. The column must reach hunt as naive UTC, whatever
+    # the machine's time zone is and whether or not pytz is installed.
+    p = tmp_path / "tz.parquet"
+    duckdb.connect().execute(
+        f"COPY (SELECT TIMESTAMPTZ '2026-12-01 14:00:00+05:00' AS TimeCreated, 'whoami /all' AS CommandLine) TO {literal(str(p))}"
+    )
+    ds = Dataset([str(p)])
+    assert ds.column_type(("TimeCreated",)) == "TIMESTAMP"
+    events: list[dict] = []  # type: ignore[type-arg]
+    res = hunt(ds, [load_rule_text(rule_yaml("s:\n  CommandLine|contains: whoami\ncondition: s"))], on_match=lambda m: events.append(m.event))
+    assert res.total_matches == 1
+    assert [e["TimeCreated"] for e in events] == [datetime(2026, 12, 1, 9, 0, 0)]

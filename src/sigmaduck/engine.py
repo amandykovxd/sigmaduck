@@ -32,6 +32,18 @@ def detect_format(path: str) -> str:
     raise SigmaDuckError(f"cannot infer format of {path!r}; use .parquet, .jsonl, .ndjson or .json")
 
 
+def _utc_select(con: duckdb.DuckDBPyConnection, src: str) -> str:
+    """``SELECT * FROM src`` with top-level TIMESTAMP WITH TIME ZONE columns turned into
+    naive UTC. DuckDB hands such values to Python as tz-aware datetimes, which need pytz
+    before DuckDB 2.0.1 and use the machine's time zone from 2.0.1 on."""
+    desc = con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()
+    tz = [str(r[0]) for r in desc if str(r[1]).upper() == "TIMESTAMP WITH TIME ZONE"]
+    if not tz:
+        return f"SELECT * FROM {src}"
+    repl = ", ".join(f"timezone('UTC', {quote_ident(c)}) AS {quote_ident(c)}" for c in tz)
+    return f"SELECT * REPLACE ({repl}) FROM {src}"
+
+
 def _connect() -> duckdb.DuckDBPyConnection:
     """A new in-memory connection without DuckDB's progress bar: DuckDB writes it to
     stdout (also when that is a file) for queries over 2 seconds, into the JSONL matches."""
@@ -56,7 +68,7 @@ class Dataset:
         plist = "[" + ", ".join(literal(p) for p in paths) + "]"
         src = f"read_parquet({plist}, union_by_name = true)" if self.format == "parquet" else f"read_json({plist}, format = 'auto', union_by_name = true)"
         try:
-            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS SELECT * FROM {src}")
+            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS {_utc_select(self.con, src)}")
             desc = self.con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
         except duckdb.Error as e:
             raise SigmaDuckError(f"cannot read data {list(paths)}: {e}") from e
