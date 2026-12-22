@@ -89,7 +89,7 @@ def document_location(source: str | None, document: int | None) -> str:
 
 _NON_SEARCH_KEYS = frozenset({"condition", "timeframe"})
 _DOCUMENT_ACTIONS = ("global", "reset", "repeat")
-_TIMEFRAME_RE = re.compile(r"^(\d+)([smhd])$")
+_TIMEFRAME_RE = re.compile(r"^(\d{1,99})([smhd])$")
 _TIMEFRAME_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 MAX_TIMEFRAME = 365_250 * 86_400  # seconds
 
@@ -212,14 +212,27 @@ def parse_rule(doc: Any, source: str | None = None) -> SigmaRule:
     )
 
 
-def load_documents(text: str, source: str | None = None) -> list[Any]:
+class YamlLoader(yaml.SafeLoader):
+    """PyYAML's safe loader, except for characters that are escaped in two parts, as in
+    JSON: it reads ``"\\ud83d\\ude00"`` as an emoji, not as two halves that are no text."""
+
+    def construct_scalar(self, node: Any) -> Any:
+        text: str = super().construct_scalar(node)
+        if node.tag == "tag:yaml.org,2002:int" and len(text) > 1000:  # 0xfff...: Python can read it, but not print it
+            raise ValueError("a number with more than 1000 digits")
+        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+def load_documents(text: str | bytes, source: str | None = None) -> list[Any]:
     """The YAML documents of a rule file. Several documents are independent rules (a
     correlation and the rules it refers to, usually); the older format where they are
     combined with ``action: global`` is not supported."""
     try:
-        docs = [d for d in yaml.safe_load_all(text) if d is not None]
+        docs = [d for d in yaml.load_all(text, Loader=YamlLoader) if d is not None]
     except (yaml.YAMLError, ValueError) as e:  # ValueError: an impossible date
         raise RuleParseError(f"{source or '<rule>'}: invalid YAML: {e}") from e
+    except Exception as e:  # PyYAML is not prepared for "!!bool x", or for a thousand nested lists
+        raise RuleParseError(f"{source or '<rule>'}: invalid YAML: {e!r}") from e
     if not docs:
         raise RuleParseError(f"{source or '<rule>'}: empty file")
     if any(isinstance(d, dict) and d.get("action") in _DOCUMENT_ACTIONS for d in docs):
@@ -227,7 +240,7 @@ def load_documents(text: str, source: str | None = None) -> list[Any]:
     return docs
 
 
-def load_rule_text(text: str, source: str | None = None) -> SigmaRule:
+def load_rule_text(text: str | bytes, source: str | None = None) -> SigmaRule:
     """The one detection rule in a YAML text."""
     docs = load_documents(text, source)
     if len(docs) > 1:
@@ -237,4 +250,4 @@ def load_rule_text(text: str, source: str | None = None) -> SigmaRule:
 
 def load_rule(path: str | Path) -> SigmaRule:
     p = Path(path)
-    return load_rule_text(p.read_text(encoding="utf-8"), str(p))
+    return load_rule_text(p.read_bytes(), str(p))
