@@ -80,3 +80,7 @@ All notable changes to this project are documented here. The format follows
 - A rule file that is not in UTF-8, or with a YAML tag that does not fit its value
   (`!!bool x`), ended `hunt` with an exception. Now only that file is left out, and files in
   UTF-16, as PowerShell writes them, are read.
+- With DuckDB 2, a single event with an empty key, like `{"": 1, "EventID": 4688}`, put all
+  events of a JSON log into one column `json`. `hunt` then skipped the rules and found
+  nothing ([#31](https://github.com/amandykovxd/sigmaduck/issues/31)). Now such a log has
+  its usual columns. Fixed in [#32](https://github.com/amandykovxd/sigmaduck/pull/32).
