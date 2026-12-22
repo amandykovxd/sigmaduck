@@ -35,6 +35,7 @@ from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import ColumnPath
 from .rule import SigmaRule
 from .sql import FALSE, SQL, TRUE, Param, quote_ident
+from .utc import in_utc
 
 # Selects the events that match any of the rules, with all columns of the data plus
 # HIT_COLUMN, a list with one element per rule: NULL if the rule does not match.
@@ -130,7 +131,7 @@ class CompiledCorrelation:
         start, end, *rest = row
         n = len(self.rule.group_by)
         value, event_count, *per_rule = rest[n:]
-        group = dict(zip(self.rule.group_by, rest[:n], strict=True))
+        group = {name: in_utc("", ctype).read(v) for (name, ctype), v in zip(_key_types(self.levels[-1]), rest[:n], strict=True)}
         return start, end, group, value, event_count, dict(zip(self.rule.rules, per_rule or [event_count], strict=True))
 
 
@@ -267,9 +268,8 @@ def _key_types(level: _Level) -> list[tuple[str, str]]:
     """``(group-by name, type)`` of the keys of a correlation."""
     out = []
     for i, name in enumerate(level.rule.group_by):
-        f = level.arms[0].fields[i]
-        assert f is not None
-        out.append((name, f.type))
+        f = level.arms[0].fields[i] if level.arms else None
+        out.append((name, "VARCHAR" if f is None else f.type))
     return out
 
 
@@ -534,7 +534,7 @@ class _Query:
         elif rule.fields and not self.direct:  # an event with several values has several rows
             events = "count(DISTINCT e)"
         columns = ["min(t) AS window_start", "max(t) AS window_end"]
-        columns += [f"{k} AS {quote_ident(name)}" for k, name in zip(self.top.keys, rule.group_by, strict=True)]
+        columns += [f"{in_utc(k, ctype).sql} AS {quote_ident(name)}" for k, (name, ctype) in zip(self.top.keys, _key_types(self.top), strict=True)]
         columns += ["max(n) FILTER (WHERE holds) AS value", f"{events} AS event_count"]
         if len(rule.rules) > 1:
             columns += [f"{events} FILTER (WHERE {r}) AS {quote_ident(name)}" for r, name in zip(self.top.flags, rule.rules, strict=True)]
