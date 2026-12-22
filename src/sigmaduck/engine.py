@@ -126,6 +126,31 @@ def iter_rule_files(paths: Iterable[str | Path]) -> Iterator[Path]:
             raise SigmaDuckError(f"rule path {str(p)!r} does not exist")
 
 
+def iter_rules(paths: Iterable[str | Path]) -> Iterator[tuple[str, Any, Rule | SigmaDuckError]]:
+    """``(location, YAML document, its rule or the reason why it cannot be loaded)`` for
+    every document in the given files and directories. If a file is not valid YAML, there
+    is one item for it, without a document."""
+    for f in iter_rule_files(paths):
+        try:
+            docs = load_documents(f.read_text(encoding="utf-8"), str(f))
+        except SigmaDuckError as e:
+            yield str(f), None, e
+            continue
+        for i, doc in enumerate(docs, 1):
+            document = i if len(docs) > 1 else None
+            result: Rule | SigmaDuckError
+            try:
+                result = parse_document(doc, str(f), document)
+            except SigmaDuckError as e:
+                result = e
+            yield document_location(str(f), document), doc, result
+
+
+def load_failure(location: str, doc: Any, e: SigmaDuckError) -> RuleLoadFailure:
+    names = tuple(str(doc[k]) for k in ("id", "name") if doc.get(k) is not None) if isinstance(doc, dict) else ()
+    return RuleLoadFailure(location, str(e), e.feature if isinstance(e, UnsupportedFeature) else None, names)
+
+
 def load_rules(paths: Iterable[str | Path]) -> tuple[list[Rule], list[RuleLoadFailure]]:
     """Every rule in the given files and directories, detection rules and correlation
     rules. A file may hold several YAML documents; one that cannot be loaded does not
@@ -133,23 +158,11 @@ def load_rules(paths: Iterable[str | Path]) -> tuple[list[Rule], list[RuleLoadFa
     refer to may be in any of the files."""
     rules: list[Rule] = []
     failures: list[RuleLoadFailure] = []
-
-    def failure(where: str, e: SigmaDuckError, doc: Any = None) -> None:
-        names = tuple(str(doc[k]) for k in ("id", "name") if doc.get(k) is not None) if isinstance(doc, dict) else ()
-        failures.append(RuleLoadFailure(where, str(e), e.feature if isinstance(e, UnsupportedFeature) else None, names))
-
-    for f in iter_rule_files(paths):
-        try:
-            docs = load_documents(f.read_text(encoding="utf-8"), str(f))
-        except SigmaDuckError as e:
-            failure(str(f), e)
-            continue
-        for i, doc in enumerate(docs, 1):
-            document = i if len(docs) > 1 else None
-            try:
-                rules.append(parse_document(doc, str(f), document))
-            except SigmaDuckError as e:
-                failure(document_location(str(f), document), e, doc)
+    for location, doc, result in iter_rules(paths):
+        if isinstance(result, SigmaDuckError):
+            failures.append(load_failure(location, doc, result))
+        else:
+            rules.append(result)
     return rules, failures
 
 

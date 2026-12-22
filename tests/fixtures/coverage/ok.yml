@@ -1,4 +1,5 @@
 title: ok
+name: ok
 logsource: {}
 detection:
   s: {a|contains: x}

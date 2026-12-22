@@ -1,4 +1,5 @@
 title: lookahead
+name: re2_rejects
 logsource: {}
 detection:
   s: {a|re: "foo(?=bar)"}
