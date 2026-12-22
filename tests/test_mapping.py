@@ -129,9 +129,10 @@ def test_load_mapping_from_file_and_errors(tmp_path: Path) -> None:
     with pytest.raises(MappingError):
         load_mapping("does-not-exist")
     bad = tmp_path / "bad.yml"
-    bad.write_text("a: [", encoding="utf-8")
-    with pytest.raises(MappingError):
-        load_mapping(bad)
+    for content in (b"a: [", b"name: 2026-02-30", "name: caf\u00e9".encode("latin-1")):
+        bad.write_bytes(content)
+        with pytest.raises(MappingError, match="invalid YAML"):
+            load_mapping(bad)
 
 
 def test_builtin_mappings_load() -> None:

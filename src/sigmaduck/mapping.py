@@ -203,17 +203,17 @@ def load_mapping(name_or_path: str | Path) -> FieldMapping:
     """Load a mapping from a YAML file path, or by built-in name (e.g. ``windows``)."""
     p = Path(name_or_path)
     if p.suffix in (".yml", ".yaml") or p.exists():
-        text = p.read_text(encoding="utf-8")
+        text = p.read_bytes()
         where = str(p)
     else:
         res = resources.files("sigmaduck") / "mappings" / f"{name_or_path}.yml"
         if not res.is_file():
             raise MappingError(f"no mapping file {str(name_or_path)!r} and no built-in mapping of that name (built-ins: {', '.join(builtin_mappings())})")
-        text = res.read_text(encoding="utf-8")
+        text = res.read_bytes()
         where = f"builtin:{name_or_path}"
     try:
         doc = yaml.load(text, Loader=YamlLoader)  # noqa: S506 - it is a SafeLoader
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, ValueError) as e:  # as in load_documents
         raise MappingError(f"{where}: invalid YAML: {e}") from e
     return parse_mapping(doc, where)
 
