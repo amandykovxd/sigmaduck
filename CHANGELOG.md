@@ -70,3 +70,13 @@ All notable changes to this project are documented here. The format follows
   with such times, with every DuckDB version before 2.0.1 (#25). Fixed in
   [#28](https://github.com/amandykovxd/sigmaduck/pull/28), thanks to
   [@jay23606](https://github.com/jay23606).
+- Some values in a rule ended `hunt` with an exception, and the other rules did not run
+  (#26): an integer outside 128 bits, an emoji as JSON escapes it (`"\ud83d\ude00"`), a
+  name with a NUL character, hundreds of nested parentheses, or simply a number if the
+  column holds lists of numbers. The emoji and the number now work, and a value that
+  cannot work is an error of that rule. Fixed in
+  [#29](https://github.com/amandykovxd/sigmaduck/pull/29), thanks to
+  [@jay23606](https://github.com/jay23606).
+- A rule file that is not in UTF-8, or with a YAML tag that does not fit its value
+  (`!!bool x`), ended `hunt` with an exception. Now only that file is left out, and files in
+  UTF-16, as PowerShell writes them, are read.

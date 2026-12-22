@@ -369,6 +369,7 @@ favour wider batches; `--batch-size` lets you try.
 | `null` / `''` | `IS NULL` / `= ''` | |
 | `\|exists: true/false` | `IS NOT NULL` / `IS NULL` | a column absent from the data counts as not existing |
 | numbers | `=` if the column is numeric, else text comparison | |
+| any value, if the column holds lists | compared with the text of the list, `[80, 443]` | `field: 443` does not match, `field\|contains: 443` does |
 | `\|gt` `\|gte` `\|lt` `\|lte` | numeric comparison, `TRY_CAST` for text columns | |
 | `\|neq` | `NOT (...)` | events without the field count as "different" |
 | `\|windash` | 5 dash variants (`-` `/` `–` `—` `―`) at word starts | same rule as pySigma |
