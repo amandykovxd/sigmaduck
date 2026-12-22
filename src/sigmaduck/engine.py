@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
-import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -16,6 +14,7 @@ from .compiler import HIT_COLUMN, CompiledRule, Compiler, LogSourceNotMapped
 from .correlation import CorrelationRule, Rule, RuleSet, parse_document
 from .correlation_sql import CompiledCorrelation, compile_correlation, in_base_rule
 from .errors import SigmaDuckError, UnsupportedFeature
+from .json_columns import JsonLog
 from .mapping import IDENTITY, ColumnPath, FieldMapping
 from .rule import SigmaRule, document_location, load_documents
 from .sql import SQL, column_ref, literal, quote_ident
@@ -23,7 +22,6 @@ from .utc import Utc, in_utc, quotable
 
 PARQUET_EXT = (".parquet", ".parq", ".pq")
 JSON_EXT = (".jsonl", ".ndjson", ".json")
-SAMPLE_SIZE = 20480  # the number of events in each JSON file that DuckDB detects the columns from
 
 
 def detect_format(path: str) -> str:
@@ -44,71 +42,44 @@ def _connect() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _columns_without_empty_key(con: duckdb.DuckDBPyConnection, paths: Sequence[str]) -> dict[str, str]:
-    """The columns (name to type) of JSON files with events that have an empty key, like
-    ``{"": 1, "EventID": 4688}``. Empty if there is no such event.
-
-    DuckDB 2 reads all events of such a log into one column ``json`` of maps, because a
-    STRUCT cannot have a field without a name. So this lets DuckDB detect the columns once
-    more, in a copy of the events that it looks at, without that key."""
-    files = [file for path in paths for (file,) in con.execute("SELECT file FROM glob(?)", [path]).fetchall()]
-    sample = f"(SELECT json FROM read_json_objects(?, format = 'auto') LIMIT {SAMPLE_SIZE})"
-    keys = {key for file in files for (key,) in con.execute(f"SELECT DISTINCT unnest(json_keys(json)) FROM {sample}", [file]).fetchall()}
-    if "" not in keys:
-        return {}
-    keys.remove("")
-    # When the types are given, DuckDB reads only ISO dates. It also detects others, such as
-    # 12-31-2026, but does not say in which format, so they are made to look like other text.
-    event = "CASE WHEN list_contains(json_keys(json), '') THEN json_merge_patch(json, '{\"\": null}') ELSE json(json) END"
-    event = rf"""regexp_replace(CAST({event} AS VARCHAR), '([:\[,]")(\s*\d{{1,2}}-\d{{1,2}}-\d[^"]*"[,\]}}])', '\1x\2', 'g')"""
-    with tempfile.TemporaryDirectory(prefix="sigmaduck-") as folder:
-        copy = str(Path(folder, "sample.json.gz"))
-        with gzip.open(copy, "wt", compresslevel=1, encoding="utf-8") as out:
-            for file in files:
-                rows = con.execute(f"SELECT {event} FROM {sample}", [file])
-                while batch := rows.fetchmany(1000):  # an event can have several MB
-                    out.writelines(f"{text}\n" for (text,) in batch)
-        source = f"read_json({literal(copy)}, format = 'newline_delimited', sample_size = -1, hive_partitioning = false)"
-        found = con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
-    if len(found) != len(keys):
-        return {}  # maps for another reason: too many different keys
-    # Not in the result: names that SQL cannot refer to, and keys that differ only in case from
-    # one before them. DuckDB calls such a column ``user_1``, but reads the key of the name given.
-    # A key that is null in all these events can have any value later.
-    return {name: "JSON" if ctype == '"NULL"' else ctype for name, ctype, *_ in found if name in keys and quotable(name)}
-
-
 class Dataset:
     """A DuckDB view (default name ``events``) over one or more files / globs."""
 
-    def __init__(self, paths: Sequence[str], con: duckdb.DuckDBPyConnection | None = None, view: str = "events", fmt: str | None = None) -> None:
+    def __init__(
+        self,
+        paths: Sequence[str],
+        con: duckdb.DuckDBPyConnection | None = None,
+        view: str = "events",
+        fmt: str | None = None,
+        sample_size: int | None = None,
+    ) -> None:
+        """The columns of JSON logs come from all events, or from the first ``sample_size``
+        events of each file."""
         if not paths:
             raise SigmaDuckError("no data paths given")
+        if sample_size is not None and sample_size < 1:
+            raise SigmaDuckError(f"the sample size must be at least 1, not {sample_size}")
         self.con = con if con is not None else _connect()
         self.view = view
         formats = {fmt or detect_format(p) for p in paths}
         if len(formats) != 1:
             raise SigmaDuckError("mixing Parquet and JSON inputs in one hunt is not supported")
         self.format = formats.pop()
-        # Paths go through literal(): CREATE VIEW cannot take bound parameters.
-        plist = "[" + ", ".join(literal(p) for p in paths) + "]"
-        src = f"read_parquet({plist}, union_by_name = true)" if self.format == "parquet" else f"read_json({plist}, format = 'auto', union_by_name = true)"
+        self.sample_size: int | None = None  # the columns come from that many events of each file, or from all
         try:
-            columns = self._open(src)
-            if self.format == "json" and columns[0][0] == "json" and columns[0][1].startswith("MAP("):
-                known = _columns_without_empty_key(self.con, paths)
-                if known:
-                    types = ", ".join(f"{literal(name)}: {literal(ctype)}" for name, ctype in known.items())
-                    columns = self._open(f"read_json({plist}, format = 'auto', records = true, columns = {{{types}}})")
+            if self.format == "json":
+                log = JsonLog(self.con, paths, sample_size)
+                table = log.table()
+                self.sample_size = log.sample_size
+            else:
+                # Paths go through literal(): CREATE VIEW cannot take bound parameters.
+                table = f"read_parquet([{', '.join(literal(p) for p in paths)}], union_by_name = true)"
+            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS SELECT * FROM {table}")
+            desc = self.con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
         except (duckdb.Error, OSError) as e:
             raise SigmaDuckError(f"cannot read data {list(paths)}: {e}") from e
-        self._top: dict[str, tuple[str, str]] = {name.lower(): (name, ctype) for name, ctype in columns}
+        self._top: dict[str, tuple[str, str]] = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
         self._cache: dict[ColumnPath, str | None] = {}
-
-    def _open(self, source: str) -> list[tuple[str, str]]:
-        """Point the view at ``source`` and return its columns."""
-        self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(self.view)} AS SELECT * FROM {source}")
-        return [(str(r[0]), str(r[1])) for r in self.con.execute(f"DESCRIBE {quote_ident(self.view)}").fetchall()]
 
     @classmethod
     def from_relation(cls, con: duckdb.DuckDBPyConnection, view: str) -> Dataset:
@@ -117,6 +88,7 @@ class Dataset:
         self.con = con
         self.view = view
         self.format = "table"
+        self.sample_size = None
         desc = con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
         self._top = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
         self._cache = {}
