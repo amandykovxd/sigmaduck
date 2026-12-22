@@ -17,6 +17,7 @@ from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping
 from .rule import SigmaRule, document_location, load_documents
 from .sql import SQL, column_ref, literal, quote_ident
+from .utc import Utc, in_utc, quotable
 
 PARQUET_EXT = (".parquet", ".parq", ".pq")
 JSON_EXT = (".jsonl", ".ndjson", ".json")
@@ -30,18 +31,6 @@ def detect_format(path: str) -> str:
     if p.endswith(JSON_EXT) or p.endswith((".jsonl.gz", ".ndjson.gz", ".json.gz")):
         return "json"
     raise SigmaDuckError(f"cannot infer format of {path!r}; use .parquet, .jsonl, .ndjson or .json")
-
-
-def _utc_select(con: duckdb.DuckDBPyConnection, src: str) -> str:
-    """``SELECT * FROM src`` with top-level TIMESTAMP WITH TIME ZONE columns turned into
-    naive UTC. DuckDB hands such values to Python as tz-aware datetimes, which need pytz
-    before DuckDB 2.0.1 and use the machine's time zone from 2.0.1 on."""
-    desc = con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()
-    tz = [str(r[0]) for r in desc if str(r[1]).upper() == "TIMESTAMP WITH TIME ZONE"]
-    if not tz:
-        return f"SELECT * FROM {src}"
-    repl = ", ".join(f"timezone('UTC', {quote_ident(c)}) AS {quote_ident(c)}" for c in tz)
-    return f"SELECT * REPLACE ({repl}) FROM {src}"
 
 
 def _connect() -> duckdb.DuckDBPyConnection:
@@ -68,7 +57,7 @@ class Dataset:
         plist = "[" + ", ".join(literal(p) for p in paths) + "]"
         src = f"read_parquet({plist}, union_by_name = true)" if self.format == "parquet" else f"read_json({plist}, format = 'auto', union_by_name = true)"
         try:
-            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS {_utc_select(self.con, src)}")
+            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS SELECT * FROM {src}")
             desc = self.con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
         except duckdb.Error as e:
             raise SigmaDuckError(f"cannot read data {list(paths)}: {e}") from e
@@ -394,14 +383,23 @@ def correlation_query(c: CompiledCorrelation, view: str, prefilter: bool = True)
     return c.query(view, prefilter_query if prefilter else None)
 
 
-def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[str, Any]]:
+def _events(dataset: Dataset, q: SQL, zoned: dict[str, Utc], chunk: int = 10_000) -> Iterator[dict[str, Any]]:
+    """Run a query that returns events with all their columns. Those in ``zoned`` have
+    times with a time zone."""
+    if zoned:
+        columns = ", ".join(f"{utc.sql} AS {quote_ident(name)}" for name, utc in zoned.items())
+        q = SQL(f"SELECT * REPLACE ({columns})\nFROM (\n", q, "\n)")
+    cur = dataset.con.execute(q.text(), q.params())
     cols = [d[0] for d in cur.description or []]
     while True:
         batch = cur.fetchmany(chunk)
         if not batch:
             return
         for row in batch:
-            yield dict(zip(cols, row, strict=True))
+            ev = dict(zip(cols, row, strict=True))
+            for name, utc in zoned.items():
+                ev[name] = utc.read(ev[name])
+            yield ev
 
 
 def hunt(
@@ -448,14 +446,14 @@ def hunt(
             st.status, st.reason = "base", "only used by correlation rules"
     runnable = [c for c in runnable if status_of[id(c.rule)].status == "run"]
     compiled = [c for c in runnable if isinstance(c, CompiledRule) and c.aggregation is None]
+    columns = {name: in_utc(quote_ident(name), ctype) for name, ctype in dataset.columns if quotable(name)}
+    zoned = {name: utc for name, utc in columns.items() if utc.sql != quote_ident(name)}
     queries = 0
     if mode == "per-rule":
         for c in compiled:
-            q = c.query(dataset.view)
-            cur = dataset.con.execute(q.text(), q.params())
             queries += 1
             st = status_of[id(c.rule)]
-            for ev in _rows(cur):
+            for ev in _events(dataset, c.query(dataset.view), zoned):
                 st.matches += 1
                 if on_match:
                     on_match(Match(c.rule, ev))
@@ -465,9 +463,8 @@ def hunt(
         chunks = [g[i : i + size] for g in groups for i in range(0, len(g), size)]
         for chunk in chunks:
             q = prefilter_query(chunk, dataset.view) if prefilter else batch_query(chunk, dataset.view)
-            cur = dataset.con.execute(q.text(), q.params())
             queries += 1
-            for ev in _rows(cur):
+            for ev in _events(dataset, q, zoned):
                 hit_ids = [h for h in ev.pop(HIT_COLUMN) if h is not None]
                 for h in hit_ids:
                     rule = chunk[h].rule

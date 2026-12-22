@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
@@ -284,15 +284,14 @@ def test_from_relation() -> None:
 
 
 def test_timestamptz_columns_are_hunted_as_utc(tmp_path: Path) -> None:
-    # 14:00 at +05:00 is 09:00 UTC. The column must reach hunt as naive UTC, whatever
+    # 14:00 at +05:00 is 09:00 UTC. Events must have it as a datetime in UTC, whatever
     # the machine's time zone is and whether or not pytz is installed.
     p = tmp_path / "tz.parquet"
-    duckdb.connect().execute(
-        f"COPY (SELECT TIMESTAMPTZ '2026-12-01 14:00:00+05:00' AS TimeCreated, 'whoami /all' AS CommandLine) TO {literal(str(p))}"
-    )
+    duckdb.connect().execute(f"COPY (SELECT TIMESTAMPTZ '2026-12-01 14:00:00+05:00' AS TimeCreated, 'whoami /all' AS CommandLine) TO {literal(str(p))}")
     ds = Dataset([str(p)])
-    assert ds.column_type(("TimeCreated",)) == "TIMESTAMP"
+    assert ds.column_type(("TimeCreated",)) == "TIMESTAMP WITH TIME ZONE"  # `compile --data` prints SQL for the file as it is
     events: list[dict] = []  # type: ignore[type-arg]
     res = hunt(ds, [load_rule_text(rule_yaml("s:\n  CommandLine|contains: whoami\ncondition: s"))], on_match=lambda m: events.append(m.event))
     assert res.total_matches == 1
-    assert [e["TimeCreated"] for e in events] == [datetime(2026, 12, 1, 9, 0, 0)]
+    assert [e["TimeCreated"] for e in events] == [datetime(2026, 12, 1, 9, 0, 0, tzinfo=timezone.utc)]
+    assert events[0]["TimeCreated"].utcoffset() == timedelta(0)
