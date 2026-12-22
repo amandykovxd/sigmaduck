@@ -29,7 +29,7 @@ from .condition import Aggregation, And, CondNode, Ident, Not, OfPattern, Or, pa
 from .errors import MappingError, RuleParseError, SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping, SourceMapping
 from .rule import AllOf, AnyOf, DetectionItem, Scalar, SearchNode, SigmaRule, parse_timeframe
-from .sql import FALSE, SQL, TRUE, Param, ParamValue, check_bindable, column_ref, quote_ident
+from .sql import FALSE, SQL, TRUE, Param, check_bindable, column_ref, quote_ident
 from .utc import in_utc
 from .values import SigmaString, Wildcard, b64, b64_offsets, encode_text
 
@@ -86,8 +86,21 @@ def _as_text(col: str, ctype: str) -> str:
     return f"CAST({in_utc(col, ctype).sql} AS VARCHAR)"
 
 
+def _is_type(ctype: str, prefixes: tuple[str, ...]) -> bool:
+    return ctype.upper().startswith(prefixes) and not ctype.endswith("]")  # INTEGER[] is a list
+
+
 def _is_numeric_type(t: str | None) -> bool:
-    return t is not None and t.upper().startswith(_NUMERIC_PREFIXES)
+    return t is not None and _is_type(t, _NUMERIC_PREFIXES)
+
+
+def _number_param(n: int | float, ctype: str) -> Param:
+    """A number to compare a column with. DuckDB converts an integer to the type of a DECIMAL
+    column, which is an error if it has no room for so many digits."""
+    decimal = re.match(r"DECIMAL\(\d+,(\d+)\)", ctype, re.IGNORECASE)
+    too_long = decimal is not None and abs(n) >= 10 ** (38 - int(decimal[1]))
+    param = Param(n)
+    return Param(float(n)) if too_long else param
 
 
 # ---------------------------------------------------------------------------------
@@ -831,11 +844,11 @@ class _Ctx:
             if m in mods:
                 num = self._number(v, m)
                 lhs = col if _is_numeric_type(ctype) else f"TRY_CAST({as_text} AS DOUBLE)"
-                return _Leaf(SQL(lhs, f" {op} ", Param(num)))
+                return _Leaf(SQL(lhs, f" {op} ", _number_param(num, ctype)))
         for part in _TIME_PARTS:
             if part in mods:
                 num = self._number(v, part)
-                ts = in_utc(col, ctype).sql if ctype.upper().startswith(("TIMESTAMP", "DATE")) else f"TRY_CAST({as_text} AS TIMESTAMP)"
+                ts = in_utc(col, ctype).sql if _is_type(ctype, ("TIMESTAMP", "DATE")) else f"TRY_CAST({as_text} AS TIMESTAMP)"
                 return _Leaf(SQL(f"date_part('{part}', {ts}) = ", Param(num)))
         if "fieldref" in mods:
             return self._fieldref(as_text, v, mods)
@@ -849,7 +862,7 @@ class _Ctx:
             v = _Str(SigmaString.literal("true" if v else "false"), False)
         if isinstance(v, (int, float)):
             if _is_numeric_type(ctype):
-                return _Leaf(SQL(f"{col} = ", Param(v)))
+                return _Leaf(SQL(f"{col} = ", _number_param(v, ctype)))
             v = _Str(SigmaString.literal(str(v)), "cased" in mods)
         if isinstance(v, str):
             v = _Str(SigmaString.parse(v), "cased" in mods)
@@ -857,9 +870,9 @@ class _Ctx:
         if _is_numeric_type(ctype) and not v.s.has_wildcards:
             text = v.s.plain()
             if _INT_RE.match(text):
-                return _Leaf(SQL(f"{col} = ", Param(int(text))))
+                return _Leaf(SQL(f"{col} = ", _number_param(int(text), ctype)))
             if _NUM_RE.match(text):
-                return _Leaf(SQL(f"{col} = ", Param(float(text))))
+                return _Leaf(SQL(f"{col} = ", _number_param(float(text), ctype)))
         like = (as_text, v.s, v.cased)
         if v.cased and not v.s.has_wildcards:
             return _Leaf(SQL(f"{as_text} = ", Param(v.s.plain())), like=like)
@@ -867,7 +880,7 @@ class _Ctx:
         return _Leaf(SQL(f"{as_text} {op} ", Param(v.s.to_like_pattern()), " ESCAPE '\\'"), like=like)
 
     @staticmethod
-    def _number(v: _V, mod: str) -> ParamValue:
+    def _number(v: _V, mod: str) -> int | float:
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return v
         if isinstance(v, str) and _NUM_RE.match(v.strip()):

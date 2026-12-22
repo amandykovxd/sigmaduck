@@ -98,7 +98,7 @@ class Dataset:
         return self._cache[path]
 
     def string_columns(self) -> list[ColumnPath]:
-        return [(name,) for name, typ in self._top.values() if typ.upper() == "VARCHAR"]
+        return [(name,) for name, typ in self._top.values() if typ.upper() == "VARCHAR" and quotable(name)]
 
     def count(self) -> int:
         row = self.con.execute(f"SELECT count(*) FROM {quote_ident(self.view)}").fetchone()

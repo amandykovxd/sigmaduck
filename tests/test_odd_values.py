@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pytest
 import yaml
 
@@ -235,3 +236,110 @@ def test_a_rule_file_in_utf_16(tmp_path: Path) -> None:
     rule = rule_yaml("s: {c|startswith: caf\u00e9}\ncondition: s").encode("utf-16")
     lines = cli(tmp_path, "hunt", {"c": "caf\u00e9 whoami"}, rule)
     assert [json.loads(line)["rule"]["title"] for line in lines] == ["test", "good"]
+
+
+# --- ordinary values, but columns that do not fit --------------------------------------------
+
+COLUMNS = {
+    "text": "'x'",
+    "bool": "true",
+    "int": "1",
+    "tiny": "1::TINYINT",
+    "huge": "1::HUGEINT",
+    "ubig": "1::UBIGINT",
+    "uhuge": "1::UHUGEINT",
+    "double": "1.5::DOUBLE",
+    "dec18": "1.5::DECIMAL(18,3)",
+    "dec38": "1234567890123456788::DECIMAL(38,0)",
+    "fraction": "0.5::DECIMAL(38,38)",
+    "ts": "TIMESTAMP '2026-01-01 09:00:00'",
+    "tz": "TIMESTAMPTZ '2026-01-01 09:00:00+00'",
+    "ns": "TIMESTAMP_NS '2026-01-01 09:00:00'",
+    "day": "DATE '2026-01-01'",
+    "time": "TIME '09:00:00'",
+    "blob": "'\\xAA'::BLOB",
+    "json": "'{\"a\": 1}'::JSON",
+    "struct": "{'a': 1}",
+    "map": "MAP {'a': 1}",
+    "ints": "[80, 443]",
+    "pair": "[80, 443]::INTEGER[2]",
+    "decs": "[1.5::DECIMAL(18,3)]",
+    "times": "[TIMESTAMP '2026-01-01 09:00:00']",
+}
+
+
+@pytest.fixture(scope="module")
+def all_types() -> Dataset:
+    """A table with a column of (nearly) every type. The second row has only NULLs."""
+    con = duckdb.connect()
+    con.execute(f"CREATE TABLE logs AS SELECT 'whoami' AS c, {', '.join(f'{v} AS {k}' for k, v in COLUMNS.items())}")
+    con.execute("INSERT INTO logs (c) VALUES (NULL)")
+    return Dataset.from_relation(con, "logs")
+
+
+@pytest.mark.parametrize(
+    ("item", "matches"),
+    [
+        # A list is compared as text, whatever is in it
+        ("ints: 80", False),
+        ("ints: '[80, 443]'", True),
+        ("ints|contains: 443", True),
+        ("ints|gt: 1", False),
+        ("ints|neq: 80", True),
+        ("pair: 80", False),
+        ("decs: 1.5", False),
+        ("times|hour: 9", False),
+        # DuckDB would convert the number to the type of the column
+        (f"dec18: {2**127 - 1}", False),
+        (f"dec18|lt: {2**127 - 1}", True),
+        (f"dec18|gt: {-(2**127)}", True),
+        (f"dec18|gt: '{'9' * 36}'", False),
+        ("fraction: 1", False),
+        ("fraction|lt: 1", True),
+        ("fraction|gte: -1", True),
+        ("fraction: 0.5", True),
+        # and that is exact, if it fits
+        ("dec38: 1234567890123456788", True),
+        ("dec38: 1234567890123456789", False),
+        ("dec38|lt: 1234567890123456789", True),
+    ],
+)
+def test_numbers_for_lists_and_decimals(all_types: Dataset, item: str, matches: bool) -> None:
+    result = hunt(all_types, load_rules_text(rule_yaml(f"s: {{{item}, c: whoami}}\ncondition: s")))
+    assert (result.statuses[0].status, result.total_matches) == ("run", int(matches))
+
+
+def test_a_log_with_a_name_that_sql_cannot_quote(tmp_path: Path) -> None:
+    """Keywords are searched in all other columns."""
+    lines = cli(tmp_path, "hunt", {"a\0b": "x", "c": "whoami"}, rule_yaml("s: [whoami]\ncondition: s"))
+    assert [json.loads(line)["rule"]["title"] for line in lines] == ["test", "good"]
+
+
+# --- everything together ---------------------------------------------------------------------
+
+
+def test_no_value_ends_a_hunt(all_types: Dataset) -> None:
+    """Modifiers and odd values, for columns of every type."""
+    modifiers = [
+        "",
+        "|contains",
+        "|cased",
+        "|neq",
+        "|exists",
+        "|windash",
+        "|re",
+        "|base64offset|contains",
+        "|wide|base64",
+        "|cidr",
+        "|gt",
+        "|fieldref",
+        "|expand",
+        "|hour",
+    ]
+    numbers = ["1", "-1", "1.5", "true", ".inf", ".nan", *(str(n) for n in (2**64, 2**127 - 1, 2**127, -(2**127), -(2**127) - 1))]
+    texts = ["null", "''", "'*'", "'-a?'", f'"{PAIR}"', f'"{HALF}"', '"a\\0b"', "10.0.0.0/8", "'2001:db8::/33'", "'%half%'", f"'{DIGITS}'", "[1, a, null]"]
+    mapping = parse_mapping({"name": "m", "placeholders": {"half": "a\ud83d"}})
+    rules = [r for v in numbers + texts for c in COLUMNS for m in modifiers for r in load_rules_text(rule_yaml(f"s: {{{c}{m}: {v}}}\ncondition: s"))]
+    result = hunt(all_types, [*rules, *load_rules_text(GOOD)], mapping, batch_size=100)
+    assert result.statuses[-1].matches == 1
+    assert {s.status for s in result.statuses} == {"run", "skipped", "unsupported", "error"}
