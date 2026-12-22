@@ -157,11 +157,11 @@ def statuses(ds: Dataset, rules: str, mapping: FieldMapping = IDENTITY) -> dict[
         (f's: {{"n|gt": "{HALF}"}}\ncondition: s', "|gt needs a number"),
         (f's: {{n: 1}}\ncondition: "s{HALF}"', "invalid identifier"),
         # numbers with more digits than Python converts
-        (f"s: {{n: '{DIGITS}'}}\ncondition: s", "4300 digits"),
-        (f"s: {{n|lt: '{DIGITS}'}}\ncondition: s", "4300 digits"),
-        (f"s: {{ts|year: '{DIGITS}'}}\ncondition: s", "4300 digits"),
-        (f"s: {{n: 1}}\ncondition: {DIGITS} of s*", "4300 digits"),
-        (f"s: {{n: 1}}\ncondition: s | count() > {DIGITS}", "4300 digits"),
+        (f"s: {{n: '{DIGITS}'}}\ncondition: s", "integer string conversion"),
+        (f"s: {{n|lt: '{DIGITS}'}}\ncondition: s", "integer string conversion"),
+        (f"s: {{ts|year: '{DIGITS}'}}\ncondition: s", "integer string conversion"),
+        (f"s: {{n: 1}}\ncondition: {DIGITS} of s*", "integer string conversion"),
+        (f"s: {{n: 1}}\ncondition: s | count() > {DIGITS}", "integer string conversion"),
         ("s: {n: 1}\ncondition: \u00b2 of s*", "invalid literal for int()"),  # a digit, but not a number: superscript 2
         # names that SQL cannot quote
         ('s: {"a\\0b": x}\ncondition: s', "NUL byte"),
