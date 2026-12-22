@@ -91,6 +91,7 @@ _NON_SEARCH_KEYS = frozenset({"condition", "timeframe"})
 _DOCUMENT_ACTIONS = ("global", "reset", "repeat")
 _TIMEFRAME_RE = re.compile(r"^(\d+)([smhd])$")
 _TIMEFRAME_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+MAX_TIMEFRAME = 365_250 * 86_400  # seconds
 
 
 def parse_timeframe(text: str, key: str = "timeframe") -> int:
@@ -100,7 +101,10 @@ def parse_timeframe(text: str, key: str = "timeframe") -> int:
     m = _TIMEFRAME_RE.match(text.strip())
     if m is None or int(m.group(1)) == 0:
         raise RuleParseError(f"invalid {key} {text!r}: expected a positive number followed by s, m, h or d, e.g. 5m")
-    return int(m.group(1)) * _TIMEFRAME_UNITS[m.group(2)]
+    seconds = int(m.group(1)) * _TIMEFRAME_UNITS[m.group(2)]
+    if seconds > MAX_TIMEFRAME:  # DuckDB could not add it to a time
+        raise RuleParseError(f"invalid {key} {text!r}: longer than 1000 years")
+    return seconds
 
 
 def _parse_item(key: str, value: Any, where: str) -> DetectionItem:
@@ -214,7 +218,7 @@ def load_documents(text: str, source: str | None = None) -> list[Any]:
     combined with ``action: global`` is not supported."""
     try:
         docs = [d for d in yaml.safe_load_all(text) if d is not None]
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, ValueError) as e:  # ValueError: an impossible date
         raise RuleParseError(f"{source or '<rule>'}: invalid YAML: {e}") from e
     if not docs:
         raise RuleParseError(f"{source or '<rule>'}: empty file")

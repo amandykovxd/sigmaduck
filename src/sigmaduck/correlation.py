@@ -22,6 +22,14 @@ METRIC_TYPES = ("value_sum", "value_avg", "value_percentile")
 OPERATORS = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "eq": "=", "neq": "<>"}
 
 
+def count_range(correlation_type: str, rules: int) -> tuple[int, int | None]:
+    """The lowest and highest count that a time window can have. A window has at least one
+    event, which may lack the field of a ``value_count``."""
+    if correlation_type == "value_count":
+        return 0, None
+    return 1, rules if correlation_type.startswith("temporal") else None
+
+
 @dataclass(frozen=True)
 class CountCondition:
     """The comparisons of a correlation ``condition``; all of them must hold."""
@@ -92,10 +100,14 @@ Rule = SigmaRule | CorrelationRule
 # YAML
 
 
+def _is_name(value: Any) -> bool:
+    return value is not None and not isinstance(value, (dict, list)) and str(value) != "" and "\x00" not in str(value)
+
+
 def _names(value: Any, where: str) -> tuple[str, ...]:
     """A list of names; a single name may be written without the list."""
     items = value if isinstance(value, list) else [] if value is None else [value]
-    if any(isinstance(i, (dict, list)) or i is None or i == "" for i in items):
+    if not all(_is_name(i) for i in items):
         raise RuleParseError(f"{where} must be a list of names")
     return tuple(str(i) for i in items)
 
@@ -106,9 +118,9 @@ def _parse_aliases(value: Any, where: str) -> dict[str, dict[str, str]]:
     if not isinstance(value, dict) or not all(isinstance(v, dict) and v for v in value.values()):
         raise RuleParseError(f"{where}: aliases must map each alias to {{rule name: field}}")
     for alias, by_rule in value.items():
-        if not all(isinstance(f, str) and f for f in by_rule.values()):
+        if not all(_is_name(f) for f in by_rule.values()):
             raise RuleParseError(f"{where}: alias {alias!r} must give one field name per rule")
-    return {str(alias): {str(rule): f for rule, f in by_rule.items()} for alias, by_rule in value.items()}
+    return {str(alias): {str(rule): str(f) for rule, f in by_rule.items()} for alias, by_rule in value.items()}
 
 
 def _parse_condition(value: Any, ctype: str, rule_count: int, where: str) -> tuple[CountCondition | str | None, tuple[str, ...]]:
@@ -133,14 +145,14 @@ def _parse_condition(value: Any, ctype: str, rule_count: int, where: str) -> tup
             raise RuleParseError(f"{where}: unknown condition operator {op!r}; expected one of {', '.join(OPERATORS)}")
         if isinstance(number, bool) or not isinstance(number, int):
             raise RuleParseError(f"{where}: condition '{op}' needs a whole number, got {number!r}")
+        if abs(number) >= 2**63:
+            raise RuleParseError(f"{where}: the number of condition '{op}' is too large")
         comparisons.append((op, number))
     if not comparisons:
         raise RuleParseError(f"{where}: the condition has no comparison; expected one of {', '.join(OPERATORS)}")
     condition = CountCondition(tuple(comparisons))
-    # A window holds at least one event, and at most all rules of the correlation.
-    # Such a rule would run and never match, which looks like "nothing found".
-    low, high = (0, None) if ctype == "value_count" else (1, rule_count if temporal else None)
-    if not any(condition.outcomes(low, high)):
+    low, high = count_range(ctype, rule_count)
+    if not any(condition.outcomes(low, high)):  # it would run and never match, which looks like "nothing found"
         limits = f"between 1 and {high}, the number of rules" if temporal else f"{low} or more"
         raise RuleParseError(f"{where}: the condition '{condition}' can never hold: the count is always {limits}")
     return condition, fields

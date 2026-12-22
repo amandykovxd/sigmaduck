@@ -10,7 +10,7 @@ from typing import Any
 
 import duckdb
 
-from .compiler import CompiledRule, Compiler, LogSourceNotMapped
+from .compiler import HIT_COLUMN, CompiledRule, Compiler, LogSourceNotMapped
 from .correlation import CorrelationRule, Rule, parse_document
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping
@@ -226,9 +226,6 @@ def compile_for_dataset(rules: Sequence[Rule], dataset: Dataset, mapping: FieldM
         runnable.append(c)
         statuses.append(RuleStatus(r, "run", missing_columns=missing))
     return runnable, statuses
-
-
-HIT_COLUMN = "__sigmaduck_rule_hits"
 
 
 def batch_query(compiled: Sequence[CompiledRule], view: str) -> SQL:

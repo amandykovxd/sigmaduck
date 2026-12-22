@@ -64,6 +64,7 @@ def test_condition_list() -> None:
         "title: t\ndetection: {s: true, condition: s}",
         "title: t\ndetection: {s: {a: 2024-01-01}, condition: s}",
         "title: t\ndetection: {s: {a: 1}, condition: 5}",
+        "title: t\ndate: 2026-13-45\ndetection: {s: {a: 1}, condition: s}",  # PyYAML raises ValueError
     ],
 )
 def test_invalid_rules(text: str) -> None:
@@ -98,7 +99,7 @@ def test_parse_timeframe(text: str, seconds: int) -> None:
     assert parse_timeframe(text) == seconds
 
 
-@pytest.mark.parametrize("bad", ["", "5", "m", "0m", "5M", "5w", "1.5h", "-1m", "5 m", "5min", "1h30m"])
+@pytest.mark.parametrize("bad", ["", "5", "m", "0m", "5M", "5w", "1.5h", "-1m", "5 m", "5min", "1h30m", "365251d", "99999999999999999999s"])
 def test_invalid_timeframes(bad: str) -> None:
     with pytest.raises(RuleParseError):
         parse_timeframe(bad)
