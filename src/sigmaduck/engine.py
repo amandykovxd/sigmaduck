@@ -133,7 +133,7 @@ def iter_rules(paths: Iterable[str | Path]) -> Iterator[tuple[str, Any, Rule | S
     is one item for it, without a document."""
     for f in iter_rule_files(paths):
         try:
-            docs = load_documents(f.read_text(encoding="utf-8"), str(f))
+            docs = load_documents(f.read_bytes(), str(f))  # PyYAML finds out the encoding
         except SigmaDuckError as e:
             yield str(f), None, e
             continue

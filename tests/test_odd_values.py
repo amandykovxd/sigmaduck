@@ -204,3 +204,34 @@ def test_text_that_cannot_be_printed(tmp_path: Path, capsys: pytest.CaptureFixtu
     lines = cli(tmp_path, "compile", EVENT, rule, "--timestamp", "ts")
     assert lines[0] == "-- good"
     assert "bad.yml" in capsys.readouterr().err
+
+
+# --- files that cannot be loaded -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rule", "reason"),
+    [
+        (rule_yaml(f"s: {{n: 0x{'f' * 4000}}}\ncondition: s"), "a number with more than 1000 digits"),
+        (f"id: 0x{'f' * 4000}\n" + rule_yaml("s: {n: 1}\ncondition: s"), "a number with more than 1000 digits"),
+        (correlation("type: event_count, rules: [base], condition: {gte: 1}").replace("5m", f"{DIGITS}s"), "invalid timespan"),
+        (rule_yaml("s: {n: !!bool x}\ncondition: s"), "KeyError"),
+        (rule_yaml('s: {n: !!int ""}\ncondition: s'), "IndexError"),
+        (rule_yaml("s: {n: !!timestamp x}\ncondition: s"), "AttributeError"),
+        (rule_yaml("s: " + "[" * 1000 + "]" * 1000 + "\ncondition: s"), "RecursionError"),
+        (rule_yaml("s: {c: caf\u00e9}\ncondition: s").encode("latin-1"), "unacceptable character #x00e9"),
+    ],
+)
+def test_a_file_that_cannot_be_loaded(tmp_path: Path, capsys: pytest.CaptureFixture[str], rule: str | bytes, reason: str) -> None:
+    lines = cli(tmp_path, "hunt", EVENT, rule, "-v")
+    assert "good" in [json.loads(line)["rule"]["title"] for line in lines]
+    err = capsys.readouterr().err
+    assert "unparseable files 1" in err
+    assert reason in err
+
+
+def test_a_rule_file_in_utf_16(tmp_path: Path) -> None:
+    """PowerShell writes such files."""
+    rule = rule_yaml("s: {c|startswith: caf\u00e9}\ncondition: s").encode("utf-16")
+    lines = cli(tmp_path, "hunt", {"c": "caf\u00e9 whoami"}, rule)
+    assert [json.loads(line)["rule"]["title"] for line in lines] == ["test", "good"]
