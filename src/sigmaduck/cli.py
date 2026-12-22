@@ -190,6 +190,10 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
         f"errors {len(res.by_status('error'))}, unparseable files {len(res.load_failures)}",
         file=err,
     )
+    if res.no_columns_found:
+        names = ", ".join(name if name.isprintable() else repr(name) for name, _ in dataset.columns)
+        found = "The data has no events" if dataset.is_empty() else f"Columns in the data: {names if len(names) <= 500 else names[:500] + ' ...'}"
+        print(f"[sigmaduck] warning: no rule found the columns it needs. {found}", file=err)
     for s in res.statuses:
         if s.status == "error" or (ns.verbose and s.status != "run"):
             print(f"  {s.status:11s} {s.rule.location}: {s.reason}", file=err)

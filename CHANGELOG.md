@@ -38,6 +38,8 @@ All notable changes to this project are documented here. The format follows
 - Files with several rules (`---`), and references between rules by name or id. The new
   `--library` option of `compile` and `hunt` adds rules that correlations can refer to
   without running them.
+- `hunt` prints a warning if no rule found the columns it needs, with the columns in the
+  data ([#32](https://github.com/amandykovxd/sigmaduck/pull/32)).
 
 ### Changed
 - `coverage` reports `near` aggregations as `aggregation:near`; other aggregations are

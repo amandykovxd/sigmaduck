@@ -9,7 +9,7 @@ import pytest
 
 from sigmaduck.cli import main
 
-from .conftest import EXAMPLES
+from .conftest import EXAMPLES, rule_yaml
 
 RULES = EXAMPLES / "rules"
 DATA = EXAMPLES / "data" / "events.jsonl"
@@ -288,6 +288,56 @@ def test_hunt_library_and_level(two_files: tuple[str, str], one_file: str, capsy
     assert run("hunt", "-r", many, "-r", base, "-d", str(DATA), "-m", "windows", "--level", "high") == (0, expected)
     rc, out = run("hunt", "-r", many, "-d", str(DATA), "-m", "windows")
     assert rc == 0 and out == "" and "errors 1" in capsys.readouterr().err
+
+
+FOREIGN = '{"foo": 1, "bar": "x"}'
+NO_COLUMN = "s: {Image: x}\ncondition: s"
+
+
+@pytest.mark.parametrize(
+    ("log", "detections", "options", "want"),
+    [
+        (FOREIGN, [NO_COLUMN], [], "Columns in the data: foo, bar"),
+        (FOREIGN, ["s: {foo: 1, Image: x}\ncondition: s"], [], "Columns in the data: foo, bar"),
+        # rules that can run without a column of their own
+        (FOREIGN, [NO_COLUMN, "s: {Image: x}\ncondition: not s"], [], "Columns in the data: foo, bar"),
+        (FOREIGN, [NO_COLUMN, "s: {Image: null}\ncondition: s"], [], "Columns in the data: foo, bar"),
+        (FOREIGN, [NO_COLUMN, "s: [x]\ncondition: s"], [], "Columns in the data: foo, bar"),
+        ('{"Message": 1}', [NO_COLUMN, "s: [x]\ncondition: s"], ["-m", "windows"], ""),
+        (FOREIGN, [NO_COLUMN, "s: {foo: 1}\ncondition: s"], [], ""),
+        (FOREIGN, [NO_COLUMN, "s: {foo: 2}\ncondition: s"], [], ""),
+        (FOREIGN, ["s: [x]\ncondition: s"], [], ""),
+        ("", [NO_COLUMN], [], "The data has no events"),
+        ("", [NO_COLUMN, "s: {Image: x}\ncondition: not s"], [], "The data has no events"),
+        ('{"winlog": {"Image2": 1}}', [NO_COLUMN], [], "Columns in the data: winlog"),
+        (json.dumps({"a\x1b[31m": 1, "b\u202e": 2, "c, d": 3, "ключ": 4}), [NO_COLUMN], [], "Columns in the data: 'a\\x1b[31m', 'b\\u202e', c, d, ключ"),
+        (json.dumps({"a" * 480: 1, "b" * 30: 2}), [NO_COLUMN], [], f"Columns in the data: {'a' * 480}, {'b' * 18} ..."),
+    ],
+)
+def test_hunt_warns_if_no_rule_finds_its_columns(
+    tmp_path: Path, log: str, detections: list[str], options: list[str], want: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "log.jsonl").write_text(log, encoding="utf-8")
+    for i, detection in enumerate(detections):
+        (tmp_path / f"{i}.yml").write_text(rule_yaml(detection), encoding="utf-8")
+    rc, _ = run("hunt", "-r", str(tmp_path), "-d", str(tmp_path / "log.jsonl"), *options)
+    assert rc == 0
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "warning" in line]
+    assert warnings == ([f"[sigmaduck] warning: no rule found the columns it needs. {want}"] if want else [])
+
+
+def test_hunt_warns_if_a_correlation_finds_no_columns(tmp_path: Path, one_file: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """The rule it refers to finds its columns, but does not run on its own."""
+    (tmp_path / "log.jsonl").write_text('{"EventID": 4625, "Channel": "Security"}', encoding="utf-8")
+    assert run("hunt", "-r", one_file, "-d", str(tmp_path / "log.jsonl"), "-m", "windows") == (0, "")
+    assert "warning: no rule found the columns it needs. Columns in the data: EventID, Channel\n" in capsys.readouterr().err
+
+
+def test_no_warning_for_rules_that_are_skipped_for_another_reason(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "linux.yml").write_text(rule_yaml(NO_COLUMN, "{product: linux}"), encoding="utf-8")
+    assert run("hunt", "-r", str(tmp_path), "-d", str(DATA), "-m", "windows") == (0, "")
+    err = capsys.readouterr().err
+    assert "skipped 1" in err and "warning" not in err
 
 
 def test_hunt_bad_data_is_error_exit_2(capsys: pytest.CaptureFixture[str]) -> None:

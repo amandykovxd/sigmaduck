@@ -146,6 +146,12 @@ class Dataset:
     def string_columns(self) -> list[ColumnPath]:
         return [(name,) for name, typ in self._top.values() if typ.upper() == "VARCHAR" and quotable(name)]
 
+    def is_empty(self) -> bool:
+        try:
+            return self.con.execute(f"SELECT 1 FROM {quote_ident(self.view)} LIMIT 1").fetchone() is None
+        except duckdb.Error:  # an event that cannot be read
+            return False
+
     def count(self) -> int:
         row = self.con.execute(f"SELECT count(*) FROM {quote_ident(self.view)}").fetchone()
         return int(row[0]) if row else 0
@@ -219,6 +225,9 @@ def reference_rules(rules: Iterable[Rule], failures: Iterable[RuleLoadFailure] =
     return RuleSet(rules, {name: f.error for f in failures for name in f.names})
 
 
+NO_COLUMNS = "cannot match: referenced columns absent from data"
+
+
 @dataclass
 class RuleStatus:
     rule: Rule
@@ -226,6 +235,7 @@ class RuleStatus:
     reason: str = ""
     matches: int = 0
     missing_columns: list[str] = field(default_factory=list)
+    found_columns: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -284,6 +294,14 @@ class HuntResult:
     def by_status(self, status: str) -> list[RuleStatus]:
         return [s for s in self.statuses if s.status == status]
 
+    @property
+    def no_columns_found(self) -> bool:
+        """Whether rules were skipped because the data lacks their columns, and no other rule
+        found a column that it names. Such a rule can still run: keywords are searched in any
+        text, and ``not selection`` is true for every event if the selection has no column."""
+        found = any(s.found_columns for s in self.statuses if s.status not in ("skipped", "base"))
+        return not found and any(s.reason == NO_COLUMNS for s in self.statuses)
+
 
 def regex_errors(con: duckdb.DuckDBPyConnection, compiled: Sequence[CompiledRule | CompiledCorrelation]) -> list[str | None]:
     """For each rule, a regular expression in its SQL that DuckDB rejects and why, or None.
@@ -340,10 +358,11 @@ def compile_for_dataset(
             statuses.append(RuleStatus(r, "error", str(e)))
             continue
         missing = sorted(".".join(p) for p in c.missing_columns)
+        found = sorted(".".join(p) for p in c.columns if dataset.column_type(p) is not None)
         if c.always_false:
-            statuses.append(RuleStatus(r, "skipped", "cannot match: referenced columns absent from data", missing_columns=missing))
+            statuses.append(RuleStatus(r, "skipped", NO_COLUMNS, missing_columns=missing, found_columns=found))
             continue
-        statuses.append(RuleStatus(r, "run", missing_columns=missing))
+        statuses.append(RuleStatus(r, "run", missing_columns=missing, found_columns=found))
         candidates.append((c, statuses[-1]))
     for (_, st), error in zip(candidates, regex_errors(dataset.con, [c for c, _ in candidates]), strict=True):
         if error is not None:

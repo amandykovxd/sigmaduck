@@ -296,6 +296,17 @@ def test_dataset_path_with_quote_is_escaped(tmp_path: Path) -> None:
     assert Dataset([str(d / "e.jsonl")]).count() == 1
 
 
+def test_is_empty(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    log.write_text("", encoding="utf-8")
+    assert Dataset([str(log)]).is_empty()
+    log.write_text('{"a": 1}\n', encoding="utf-8")
+    ds = Dataset([str(log)])
+    assert not ds.is_empty()
+    log.unlink()
+    assert not ds.is_empty()  # there was something, but it cannot be read
+
+
 def test_no_progress_bar_on_own_connections(tmp_path: Path) -> None:
     # DuckDB prints the bar to stdout, where it would end up between the JSONL lines
     p = tmp_path / "e.jsonl"
