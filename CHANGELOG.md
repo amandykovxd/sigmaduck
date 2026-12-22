@@ -60,3 +60,6 @@ All notable changes to this project are documented here. The format follows
   backreferences) ended `hunt` with an exception, and the other rules did not run. Now it
   is an error of that rule, or of the correlation that refers to it (#22). `compile`
   reports it as well, instead of printing SQL that cannot run.
+- An event with a time close to the first or last one that DuckDB can store ended `hunt`
+  with an exception if a rule had a `timeframe`. Events outside the years 1 to 9999 are
+  now left out, as in correlations.

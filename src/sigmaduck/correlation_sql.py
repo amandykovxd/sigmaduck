@@ -29,14 +29,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .compiler import HIT_COLUMN, CompiledRule, Compiler, SourcePart, _and, _as_text, _or, _parenthesized, render
+from .compiler import HIT_COLUMN, TIME_RANGE, CompiledRule, Compiler, SourcePart, _and, _as_text, _or, _parenthesized, render
 from .correlation import METRIC_TYPES, OPERATORS, CorrelationRule, CountCondition, ResolvedCorrelation, count_range
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import ColumnPath
 from .rule import SigmaRule
 from .sql import FALSE, SQL, TRUE, Param, quote_ident
-
-TIME_RANGE = "BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23:59:59.999999'"
 
 # Selects the events that match any of the rules, with all columns of the data plus
 # HIT_COLUMN, a list with one element per rule: NULL if the rule does not match.

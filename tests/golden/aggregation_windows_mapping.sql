@@ -5,27 +5,30 @@ SELECT
   count(DISTINCT "__sigmaduck_value") AS value,
   count(*) AS event_count
 FROM (
-  SELECT
-    time_bucket(to_seconds(600), CASE WHEN regexp_matches("TimeCreated", '\d:\d\d(:\d\d(\.\d+)?)?([zZ]|[+-]\d\d(:?\d\d)?)$') THEN timezone('UTC', TRY_CAST("TimeCreated" AS TIMESTAMPTZ)) ELSE TRY_CAST("TimeCreated" AS TIMESTAMP) END, TIMESTAMP '1970-01-01 00:00:00') AS "__sigmaduck_window",
-    CASE WHEN "__sigmaduck_part_0" THEN "ParentImage" ELSE "ParentProcessName" END AS "__sigmaduck_group",
-    "CommandLine" AS "__sigmaduck_value"
+  SELECT *, CASE WHEN "__sigmaduck_time" BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23:59:59.999999' THEN time_bucket(to_seconds(600), "__sigmaduck_time", TIMESTAMP '1970-01-01 00:00:00') END AS "__sigmaduck_window"
   FROM (
-    SELECT *, (coalesce("Channel" ILIKE 'Microsoft-Windows-Sysmon/Operational' ESCAPE '\', FALSE) AND coalesce("EventID" ILIKE '1' ESCAPE '\', FALSE) AND coalesce("ParentImage" ILIKE '%\\powershell.exe' ESCAPE '\', FALSE) AND coalesce("Image" ILIKE '%\\nslookup.exe' ESCAPE '\', FALSE)) AS "__sigmaduck_part_0"
+    SELECT
+      CASE WHEN regexp_matches("TimeCreated", '\d:\d\d(:\d\d(\.\d+)?)?([zZ]|[+-]\d\d(:?\d\d)?)$') THEN timezone('UTC', TRY_CAST("TimeCreated" AS TIMESTAMPTZ)) ELSE TRY_CAST("TimeCreated" AS TIMESTAMP) END AS "__sigmaduck_time",
+      CASE WHEN "__sigmaduck_part_0" THEN "ParentImage" ELSE "ParentProcessName" END AS "__sigmaduck_group",
+      "CommandLine" AS "__sigmaduck_value"
     FROM (
-      SELECT *
-      FROM "events"
-      WHERE (
-        (
-          coalesce("Channel" ILIKE 'Microsoft-Windows-Sysmon/Operational' ESCAPE '\', FALSE)
-          AND coalesce("EventID" ILIKE '1' ESCAPE '\', FALSE)
-          AND coalesce("ParentImage" ILIKE '%\\powershell.exe' ESCAPE '\', FALSE)
-          AND coalesce("Image" ILIKE '%\\nslookup.exe' ESCAPE '\', FALSE)
-        )
-        OR (
-          coalesce("Channel" ILIKE 'Security' ESCAPE '\', FALSE)
-          AND coalesce("EventID" ILIKE '4688' ESCAPE '\', FALSE)
-          AND coalesce("ParentProcessName" ILIKE '%\\powershell.exe' ESCAPE '\', FALSE)
-          AND coalesce("NewProcessName" ILIKE '%\\nslookup.exe' ESCAPE '\', FALSE)
+      SELECT *, (coalesce("Channel" ILIKE 'Microsoft-Windows-Sysmon/Operational' ESCAPE '\', FALSE) AND coalesce("EventID" ILIKE '1' ESCAPE '\', FALSE) AND coalesce("ParentImage" ILIKE '%\\powershell.exe' ESCAPE '\', FALSE) AND coalesce("Image" ILIKE '%\\nslookup.exe' ESCAPE '\', FALSE)) AS "__sigmaduck_part_0"
+      FROM (
+        SELECT *
+        FROM "events"
+        WHERE (
+          (
+            coalesce("Channel" ILIKE 'Microsoft-Windows-Sysmon/Operational' ESCAPE '\', FALSE)
+            AND coalesce("EventID" ILIKE '1' ESCAPE '\', FALSE)
+            AND coalesce("ParentImage" ILIKE '%\\powershell.exe' ESCAPE '\', FALSE)
+            AND coalesce("Image" ILIKE '%\\nslookup.exe' ESCAPE '\', FALSE)
+          )
+          OR (
+            coalesce("Channel" ILIKE 'Security' ESCAPE '\', FALSE)
+            AND coalesce("EventID" ILIKE '4688' ESCAPE '\', FALSE)
+            AND coalesce("ParentProcessName" ILIKE '%\\powershell.exe' ESCAPE '\', FALSE)
+            AND coalesce("NewProcessName" ILIKE '%\\nslookup.exe' ESCAPE '\', FALSE)
+          )
         )
       )
     )
@@ -43,27 +46,30 @@ SELECT
   count(DISTINCT "__sigmaduck_value") AS value,
   count(*) AS event_count
 FROM (
-  SELECT
-    time_bucket(to_seconds(?), CASE WHEN regexp_matches("TimeCreated", ?) THEN timezone('UTC', TRY_CAST("TimeCreated" AS TIMESTAMPTZ)) ELSE TRY_CAST("TimeCreated" AS TIMESTAMP) END, TIMESTAMP '1970-01-01 00:00:00') AS "__sigmaduck_window",
-    CASE WHEN "__sigmaduck_part_0" THEN "ParentImage" ELSE "ParentProcessName" END AS "__sigmaduck_group",
-    "CommandLine" AS "__sigmaduck_value"
+  SELECT *, CASE WHEN "__sigmaduck_time" BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23:59:59.999999' THEN time_bucket(to_seconds(?), "__sigmaduck_time", TIMESTAMP '1970-01-01 00:00:00') END AS "__sigmaduck_window"
   FROM (
-    SELECT *, (coalesce("Channel" ILIKE ? ESCAPE '\', FALSE) AND coalesce("EventID" ILIKE ? ESCAPE '\', FALSE) AND coalesce("ParentImage" ILIKE ? ESCAPE '\', FALSE) AND coalesce("Image" ILIKE ? ESCAPE '\', FALSE)) AS "__sigmaduck_part_0"
+    SELECT
+      CASE WHEN regexp_matches("TimeCreated", ?) THEN timezone('UTC', TRY_CAST("TimeCreated" AS TIMESTAMPTZ)) ELSE TRY_CAST("TimeCreated" AS TIMESTAMP) END AS "__sigmaduck_time",
+      CASE WHEN "__sigmaduck_part_0" THEN "ParentImage" ELSE "ParentProcessName" END AS "__sigmaduck_group",
+      "CommandLine" AS "__sigmaduck_value"
     FROM (
-      SELECT *
-      FROM "events"
-      WHERE (
-        (
-          coalesce("Channel" ILIKE ? ESCAPE '\', FALSE)
-          AND coalesce("EventID" ILIKE ? ESCAPE '\', FALSE)
-          AND coalesce("ParentImage" ILIKE ? ESCAPE '\', FALSE)
-          AND coalesce("Image" ILIKE ? ESCAPE '\', FALSE)
-        )
-        OR (
-          coalesce("Channel" ILIKE ? ESCAPE '\', FALSE)
-          AND coalesce("EventID" ILIKE ? ESCAPE '\', FALSE)
-          AND coalesce("ParentProcessName" ILIKE ? ESCAPE '\', FALSE)
-          AND coalesce("NewProcessName" ILIKE ? ESCAPE '\', FALSE)
+      SELECT *, (coalesce("Channel" ILIKE ? ESCAPE '\', FALSE) AND coalesce("EventID" ILIKE ? ESCAPE '\', FALSE) AND coalesce("ParentImage" ILIKE ? ESCAPE '\', FALSE) AND coalesce("Image" ILIKE ? ESCAPE '\', FALSE)) AS "__sigmaduck_part_0"
+      FROM (
+        SELECT *
+        FROM "events"
+        WHERE (
+          (
+            coalesce("Channel" ILIKE ? ESCAPE '\', FALSE)
+            AND coalesce("EventID" ILIKE ? ESCAPE '\', FALSE)
+            AND coalesce("ParentImage" ILIKE ? ESCAPE '\', FALSE)
+            AND coalesce("Image" ILIKE ? ESCAPE '\', FALSE)
+          )
+          OR (
+            coalesce("Channel" ILIKE ? ESCAPE '\', FALSE)
+            AND coalesce("EventID" ILIKE ? ESCAPE '\', FALSE)
+            AND coalesce("ParentProcessName" ILIKE ? ESCAPE '\', FALSE)
+            AND coalesce("NewProcessName" ILIKE ? ESCAPE '\', FALSE)
+          )
         )
       )
     )

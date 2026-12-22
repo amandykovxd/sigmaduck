@@ -400,8 +400,8 @@ compile to one `GROUP BY` query that returns groups, not events:
   `windows` mapping) or from `--timestamp <column>` on `compile` and `hunt`. The column
   may be TIMESTAMP, TIMESTAMP WITH TIME ZONE, DATE or ISO 8601 text. Text with `Z` or an
   offset is converted to UTC; text without one is taken as UTC, whatever the machine's
-  time zone. Events whose time is missing or unreadable are left out. A rule with a
-  `timeframe` but no timestamp column is reported as unsupported
+  time zone. Events whose time is missing, unreadable or outside the years 1 to 9999 are
+  left out. A rule with a `timeframe` but no timestamp column is reported as unsupported
   (`timeframe-without-timestamp`); a timestamp column that the data doesn't have skips it.
 - **Groups use exact values**: `whoami` and `WHOAMI` are two groups, although the
   search part matches both. Without `by`, all matching events form one group.

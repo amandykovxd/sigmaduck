@@ -133,6 +133,13 @@ def test_first_and_last_year(tmp_path: Path) -> None:
         assert [m.window_start.year for m in got] == [1, 9999]
 
 
+def test_dates_outside_the_range_of_timestamp_are_left_out(tmp_path: Path) -> None:
+    con = duckdb.connect()
+    con.execute("CREATE TABLE events AS SELECT CAST(t AS DATE) AS ts, 1 AS a FROM (VALUES ('2026-12-01'), ('5877642-06-25 (BC)'), ('5881580-07-10')) AS v(t)")
+    rule = RULES + correlation("type: event_count, rules: [a], timespan: 1d, condition: {gte: 1}")
+    assert [(m.window_start, m.event_count) for m in find(tmp_path, rule, Dataset.from_relation(con, "events"))] == [(dt.datetime(2026, 12, 1), 1)]
+
+
 @pytest.mark.parametrize("session", ["UTC", "Asia/Almaty", "America/New_York"])
 def test_time_zones(tmp_path: Path, session: str) -> None:
     con = duckdb.connect()

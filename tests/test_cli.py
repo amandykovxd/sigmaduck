@@ -54,7 +54,7 @@ def test_compile_aggregation_rule(tmp_path: Path) -> None:
     rc, out = run("compile", "-m", "windows", "-d", str(DATA), str(rule))
     assert rc == 0
     assert "-- aggregation: count(TargetUserName) by IpAddress > 3, in fixed 5m windows from 1970-01-01 00:00 UTC; one row per group" in out
-    assert "GROUP BY" in out and 'time_bucket(to_seconds(300), "TimeCreated"' in out
+    assert "GROUP BY" in out and '"TimeCreated" AS "__sigmaduck_time"' in out and 'time_bucket(to_seconds(300), "__sigmaduck_time"' in out
     assert "HAVING count(DISTINCT" in out and out.rstrip().endswith(";")
     rc, out = run("compile", "--params", "-m", "windows", "--timestamp", "EventTime", str(rule))
     assert rc == 0
