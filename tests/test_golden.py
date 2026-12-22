@@ -1,4 +1,5 @@
-"""Golden tests: the exact SQL for a few representative rules.
+"""Golden tests: the exact SQL for a few representative rules. In a file with several
+rules, that of the last one, a correlation.
 
 Regenerate after an intentional change with ``UPDATE_GOLDEN=1 pytest tests/test_golden.py``
 and review the diff.
@@ -11,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from sigmaduck import IDENTITY, Compiler, load_mapping, load_rule
+from sigmaduck import IDENTITY, Compiler, CorrelationRule, RuleSet, load_mapping, load_rules_text
+from sigmaduck.correlation_sql import compile_correlation
 
 GOLDEN = Path(__file__).parent / "golden"
 CASES = sorted(GOLDEN.glob("*.yml"))
@@ -20,7 +22,9 @@ CASES = sorted(GOLDEN.glob("*.yml"))
 @pytest.mark.parametrize("rule_path", CASES, ids=[p.stem for p in CASES])
 def test_golden_sql(rule_path: Path) -> None:
     mapping = load_mapping("windows") if "mapping" in rule_path.stem else IDENTITY
-    compiled = Compiler(mapping).compile(load_rule(rule_path))
+    rules = load_rules_text(rule_path.read_text(encoding="utf-8"), str(rule_path))
+    rule = rules[-1]
+    compiled = compile_correlation(Compiler(mapping), RuleSet(rules).resolve(rule)) if isinstance(rule, CorrelationRule) else Compiler(mapping).compile(rule)
     q = compiled.query("events")
     actual = f"{q.inline()};\n-- placeholders:\n{q.text()};\n-- params: {q.params()!r}\n"
     expected_path = rule_path.with_suffix(".sql")

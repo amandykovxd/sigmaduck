@@ -9,7 +9,7 @@ name lives in. Example::
     unmapped_fields: passthrough      # or: error
     unmatched_logsource: skip         # or: passthrough
     keyword_fields: [Message]         # columns searched by keyword (list) detections
-    timestamp: TimeCreated            # event time column, used for aggregation timeframes
+    timestamp: TimeCreated            # event time column, for aggregation timeframes and correlations
     fields:                           # global renames, apply to every log source
       EventID: EventID
     placeholders:                     # values for the |expand modifier

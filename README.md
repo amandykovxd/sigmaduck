@@ -31,8 +31,8 @@ parser and condition grammar because it targets one engine and does things speci
 it: it compiles against the actual schema of the data (column types, STRUCT fields,
 columns that don't exist), turns value lists into RE2 alternations, and runs many
 rules per scan. It is much smaller than pySigma and supports fewer things: no
-processing-pipeline language, no correlation rules, no other backends. If you need a
-SIEM query, use pySigma.
+processing-pipeline language, no Sigma filters, no other backends. If you need a SIEM
+query, use pySigma.
 
 ## Architecture
 
@@ -43,9 +43,13 @@ flowchart LR
     M[mapping YAML<br/>log sources + fields] --> K
     L --> K[compiler.py<br/>modifiers to boolean tree<br/>constant folding, regex merging]
     C --> K
+    L --> CR[correlation.py<br/>references between rules]
+    CR --> CS[correlation_sql.py<br/>time windows]
+    K --> CS
     D[(JSONL / Parquet<br/>files or globs)] --> V[engine.Dataset<br/>DuckDB view + schema]
     V -- column types,<br/>missing columns --> K
     K --> S[SQL text + bound params]
+    CS --> S
     S --> H[engine.hunt<br/>N rules per scan]
     V --> H
     H --> O[JSONL matches / table]
@@ -63,9 +67,12 @@ flowchart LR
   `Channel` + `EventID`) and the column names. If several entries match (Sysmon EID 1 and
   Security 4688 both provide `process_creation`), the rule is compiled once per entry
   and the results are ORed.
+- **`correlation.py`** loads correlation rules and files with several rules, and finds the
+  rules that a correlation refers to. **`correlation_sql.py`** turns the compiled rules and
+  the correlation into one query with window functions.
 - **`engine.py`** creates a DuckDB view over the files (`union_by_name`), answers the
   compiler's schema questions and runs the rules: event rules several per scan,
-  aggregation rules one `GROUP BY` query each.
+  aggregation and correlation rules one query each.
 
 ## Install
 
@@ -77,9 +84,9 @@ pip install -e .                               # dependencies: duckdb, PyYAML
 
 ## Usage
 
-These outputs come from the files in [`examples/`](examples/): seven hand-written rules
-(one of them an aggregation) and 23 Windows events. `tests/test_examples.py` pins the
-same results.
+These outputs come from the files in [`examples/`](examples/): eight hand-written rules
+(one of them an aggregation, one a correlation of three more) and 24 Windows events.
+`tests/test_examples.py` pins the same results.
 
 ### `compile`: print the SQL
 
@@ -121,13 +128,14 @@ WHERE (
 (The last block is shortened here.) Without `--data`, every column is assumed to be
 VARCHAR, so `EventID` is compared as text. With `--data logs.parquet` the compiler uses
 the real types (`"EventID" = 1`) and reports columns the data doesn't have. `--params`
-prints `?` placeholders and a JSON list of parameters, which is what `hunt` executes.
+prints `?` placeholders and a JSON list of parameters, which is what `hunt` executes. A
+correlation is one query; the rules it refers to are not printed on their own.
 
 ### `hunt`: run rules over files
 
 ```text
 $ sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows -f table
-[sigmaduck] 7 rules run in 4 queries, 10 matches, 0.03s; skipped 0, unsupported 0, errors 0, unparseable files 0
+[sigmaduck] 8 rules run in 5 queries, 11 matches, 0.03s; only used by correlations 3, skipped 0, unsupported 0, errors 0, unparseable files 0
  matches  level         rule                                               id
        2  high          Office Application Spawning A Shell                6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e03
        2  medium        Outbound Connection From Script Host To Public IP  6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e04
@@ -135,12 +143,13 @@ $ sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows -f t
        1  high          Certutil Used To Download A File                   6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e06
        1  medium        Failed Logons For Many Accounts From One Source    6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e07
        1  critical      LSASS Memory Dump Via Comsvcs MiniDump             6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e02
+       1  high          Password Spraying Followed By A Logon              6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e0b
        1  medium        Run Key Pointing To User-Writable Folder           6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e05
 ```
 
 One query per log source for the event rules (process creation, network connection,
-registry), plus one for the aggregation rule. For an aggregation rule, "matches" are
-groups, not events.
+registry), plus one for the aggregation rule and one for the correlation. For these two,
+"matches" are groups, not events.
 
 The default output is one JSON line per (event, rule) match:
 
@@ -161,6 +170,13 @@ $ sigmaduck hunt -r examples/rules/sec_failed_logons_many_accounts_one_source.ym
 `value` is what the condition compared (here: 4 different accounts), `event_count` the
 number of matching events in the group. Without `timeframe` the window fields are
 `null`, without `by` the group is `{}`.
+
+A correlation rule reports one line per match (see [Correlation rules](#correlation-rules)):
+
+```text
+$ sigmaduck hunt -r examples/rules/sec_password_spraying_then_logon.yml -d examples/data/events.jsonl -m windows 2>/dev/null
+{"rule": {"id": "6f3f1c1e-7d0a-4c55-9b1e-1a2b3c4d5e0b", "title": "Password Spraying Followed By A Logon", "level": "high"}, "correlation": {"condition": "temporal_ordered(password_spraying, network_logon) by IpAddress within 15m", "group": {"IpAddress": "10.20.4.99"}, "window_start": "2026-12-01T09:41:40.250000", "window_end": "2026-12-01T09:43:02.700000", "value": 2, "event_count": 3, "events_by_rule": {"password_spraying": 2, "network_logon": 1}}}
+```
 
 `--data` accepts globs and can be repeated. `-v` lists rules that were skipped and why
 (log source not in the mapping, unsupported feature, every referenced column missing).
@@ -194,6 +210,22 @@ q = compiled.query(ds.view)
 rows = ds.con.execute(q.text(), q.params()).fetchall()  # values are bound parameters
 ```
 
+Correlations need the rules they refer to, so rules are loaded and run together:
+
+```python
+from sigmaduck.engine import hunt, load_rules
+
+rules, failures = load_rules(["rules/"])  # files and directories
+result = hunt(
+    ds,
+    rules,
+    load_mapping("windows"),
+    load_failures=failures,
+    on_match=lambda m: print(m.rule.title, m.event),
+    on_correlation=lambda m: print(m.rule.title, m.group, m.window_start, m.window_end, m.value),
+)
+```
+
 ## Results against SigmaHQ
 
 Measured against SigmaHQ/sigma at commit
@@ -216,10 +248,14 @@ The `unsupported/` and `deprecated/` folders aren't in the table. `unsupported/`
 SigmaHQ keeps rules its own converters can't handle, mostly legacy aggregations
 (`| count() by x > n`). With aggregation support, 73 / 87 of them run (27 / 87 before):
 all 46 `count` and `sum` rules now pass. The 14 left are 7 `near` aggregations,
-4 conditions that are not valid Sigma and 3 multi-document rules. With the `windows`
-mapping instead of the identity mapping it is 45 / 87: 28 of these rules are for DNS,
-firewall, web server, Zeek, Linux or cloud logs, which that mapping does not cover.
-`deprecated/` is 171 / 174.
+4 conditions that are not valid Sigma and 3 rules in several parts (`action: global`).
+With the `windows` mapping instead of the identity mapping it is 45 / 87: 28 of these
+rules are for DNS, firewall, web server, Zeek, Linux or cloud logs, which that mapping
+does not cover. `deprecated/` is 171 / 174.
+
+**Correlation rules.** The pinned commit has none, in any folder (a test in
+`tests/test_sigmahq.py` checks this), so there is no coverage to report for them yet.
+`coverage` counts them separately as soon as there are any.
 
 **Regression samples.** SigmaHQ includes real event samples for 474 rules
 (`regression_data/`: an EVTX file plus a JSON rendering, and the expected number of
@@ -377,6 +413,102 @@ compile to one `GROUP BY` query that returns groups, not events:
 - An aggregation inside a condition list (`condition: [a | count() > 5, b]`) is not
   supported.
 
+## Correlation rules
+
+A correlation rule relates events that other rules match: many failed logons of one user,
+or password spraying followed by a logon. sigmaduck implements version 2.1.0 (2025-08-02)
+of the [Sigma Correlation Rules Specification](https://github.com/SigmaHQ/sigma-specification/blob/v2.1.0/specification/sigma-correlation-rules-specification.md),
+except for its metric types. Two of the four rules in
+[`sec_password_spraying_then_logon.yml`](examples/rules/sec_password_spraying_then_logon.yml),
+shortened:
+
+```yaml
+title: Password Spraying
+name: password_spraying
+correlation:
+  type: value_count
+  rules: [failed_logon]           # names of rules, here in the same file
+  group-by: [IpAddress]
+  timespan: 5m
+  condition: {field: TargetUserName, gte: 4}
+---
+title: Password Spraying Followed By A Logon
+correlation:
+  type: temporal_ordered
+  rules: [password_spraying, network_logon]
+  group-by: [IpAddress]
+  timespan: 15m
+```
+
+| attribute | meaning |
+|---|---|
+| `type: event_count` | number of events that match any of the rules; an event that matches several counts once |
+| `type: value_count` | number of different values of `condition.field`; NULL is not a value. A list of fields counts combinations |
+| `type: temporal` | number of rules that match something in the window, in any order; without a `condition`, all must |
+| `type: temporal_ordered` | the same, in the order of the rules. Only for all rules: other conditions are not supported |
+| `type: value_sum` `value_avg` `value_percentile` | not supported |
+| `rules` | detection rules and other correlations, by `name` or `id` |
+| `group-by` | any number of fields; without it, all events are one group |
+| `timespan` | number and unit: `s` `m` `h` `d` |
+| `condition` | `gt` `gte` `lt` `lte` `eq` `neq`; if there are several, all must hold. pySigma's boolean conditions (`rule_a and not rule_b`) are not supported |
+| `aliases` | a name for fields that are called differently in the rules |
+| `generate: true` | also report the rules it refers to on their own; by default only the correlation is reported |
+
+The details that decide what matches:
+
+- **Windows slide.** Events are in one window if the last is at most one `timespan` later
+  than the first; exactly `5m` apart is still within `5m`. The specification asks for this
+  where the backend allows it. The fixed windows of legacy aggregations can miss a burst
+  that crosses a boundary.
+- **A match is a period.** Windows that satisfy the condition and share an event are
+  joined into one match, from its first to its last event. `value` is the highest count of
+  a single window; `event_count` and `events_by_rule` count the events of the match.
+- **Upper limits are checked on full windows**, into which no further event of the group
+  fits. This applies to `lt`, `lte`, `eq`, `neq` and ranges: `lte: 2` would otherwise be
+  true at the start of every burst. A window has at least one event, so a correlation
+  cannot find that nothing happened. A condition that can never hold is an error.
+- **Time** comes from the same column as for [aggregations](#aggregations). Events without
+  a readable time are left out. Events with equal times are in the same windows, and
+  `temporal_ordered` takes them as being in order, but one event is never two steps in a
+  row.
+- **Groups use exact values.** Events with NULL in a `group-by` field are left out. If the
+  field is a number in one log source and text in another, it is compared as text.
+- **A correlation of a correlation** uses the events at which the inner condition holds,
+  looking back one inner `timespan`. In the example that is the failed logon for the fourth
+  account and later ones for as long as there are four, so the match starts there and not
+  at the first failure. (With an upper limit, it is the last event of a full window.) An
+  outer `event_count` counts each inner match once, when its condition first held. In the
+  outer `group-by`, a name that the inner one also groups by is that group; other names
+  are fields of the event.
+- **References** are looked up in the same file first, then in all rules given. If one is
+  missing, ambiguous or circular, that correlation is an error and the other rules still
+  run. `--library <path>` adds rules that correlations can refer to without running them,
+  for example `hunt -r my_correlations --library sigma/rules`.
+
+`hunt` runs one query per correlation, which reads the data once however many rules it is
+built on. That is also what lets it count an event once if several rules match it. The
+alternative is one scan per rule (a `UNION ALL`). For rules that each match few events, on
+10 M events in Parquet and 1 M events in JSONL:
+
+| rules | Parquet, scan per rule | Parquet, one scan | JSONL, scan per rule | JSONL, one scan |
+|---:|---:|---:|---:|---:|
+| 2 | 0.27 s | 0.43 s | 0.41 s | 0.26 s |
+| 5 | 0.71 s | 0.76 s | 1.15 s | 0.32 s |
+| 10 | 1.54 s | 1.25 s | 2.31 s | 0.40 s |
+| 15 | 2.33 s | 1.70 s | 3.52 s | 0.46 s |
+
+One scan is 1.6 to 7.7 times as fast on JSONL, which every scan has to parse again. On
+Parquet it is slower for two rules and only faster from somewhere between 5 and 10. The
+window functions took 0.01 s or less of these times. With a broad rule they are most of
+the work: an `event_count` of all 4.6 M process creation events in the Parquet file by host
+took 2.9 s, 2.5 s of it in the window functions. Best of 3 on the machine of the
+[benchmark](#benchmark) above, with 3 DuckDB threads and other work running (load average 4):
+
+```sh
+python benchmarks/correlation.py --events 10000000 --threads 3
+python benchmarks/correlation.py --events 1000000 --format jsonl --threads 3
+```
+
 ## Supported features
 
 | feature | status |
@@ -387,7 +519,9 @@ compile to one `GROUP BY` query that returns groups, not events:
 | placeholders (`\|expand`) | only with values in a mapping file |
 | log-source mapping (conditions + field renames, STRUCT paths) | supported, YAML; one built-in `windows` mapping |
 | legacy aggregations (`\| count() by x > n`), `timeframe` | supported: `count` `sum` `min` `max` `avg`, one `by` field, fixed time windows (see [Aggregations](#aggregations)); `near` is not |
-| correlation rules, Sigma filters, multi-document (`action: global`) rules | **not supported** (rejected) |
+| correlation rules | supported: `event_count` `value_count` `temporal` `temporal_ordered`, sliding time windows (see [Correlation rules](#correlation-rules)); `value_sum` `value_avg` `value_percentile` are not |
+| several rules in one file (`---`) | supported |
+| Sigma filters, rules in parts (`action: global`) | **not supported** (rejected) |
 | pySigma processing pipelines | **not supported**; sigmaduck has its own simpler mapping format |
 | other SQL engines | no; the SQL uses DuckDB functions |
 
@@ -410,16 +544,22 @@ compile to one `GROUP BY` query that returns groups, not events:
 - Only the positive regression samples check behaviour against SigmaHQ; there is no
   differential test against pySigma output yet.
 - Performance work is basic (see benchmark): there is no rule de-duplication across
-  rules and no parallelism beyond DuckDB's own. Each aggregation rule scans the data
-  once more.
-- Aggregation windows are fixed, not sliding (see [Aggregations](#aggregations)), and a
-  mapping has one timestamp column for all its log sources.
+  rules and no parallelism beyond DuckDB's own. Each aggregation rule and each
+  correlation scans the data once more.
+- The windows of legacy aggregations are fixed, not sliding (see
+  [Aggregations](#aggregations)), and a mapping has one timestamp column for all its log
+  sources.
+- DuckDB before 1.3 reads milliseconds in JSON files as microseconds (`40.250` as
+  `40.000250`), so time windows can be off by up to a second there. Parquet files are not
+  affected.
+- Correlations have not been checked against SigmaHQ rules or samples, because there are
+  none yet. The tests compare the SQL with a second implementation in Python, which has the
+  same reading of the specification.
 
 ## Roadmap
 
 Open items are tracked as [GitHub issues](https://github.com/amandykovxd/sigmaduck/issues):
-more built-in mappings (ECS, flat Winlogbeat, auditd),
-correlation rules (which would also cover `near`), Parquet output for matches, and a
+more built-in mappings (ECS, flat Winlogbeat, auditd), Parquet output for matches, and a
 differential test against pySigma.
 
 ## Further reading

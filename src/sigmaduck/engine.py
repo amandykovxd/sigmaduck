@@ -10,10 +10,12 @@ from typing import Any
 
 import duckdb
 
-from .compiler import CompiledRule, Compiler, LogSourceNotMapped
+from .compiler import HIT_COLUMN, CompiledRule, Compiler, LogSourceNotMapped
+from .correlation import CorrelationRule, Rule, RuleSet, parse_document
+from .correlation_sql import CompiledCorrelation, compile_correlation
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping
-from .rule import SigmaRule, load_rule
+from .rule import SigmaRule, document_location, load_documents
 from .sql import SQL, column_ref, literal, quote_ident
 
 PARQUET_EXT = (".parquet", ".parq", ".pq")
@@ -30,13 +32,21 @@ def detect_format(path: str) -> str:
     raise SigmaDuckError(f"cannot infer format of {path!r}; use .parquet, .jsonl, .ndjson or .json")
 
 
+def _connect() -> duckdb.DuckDBPyConnection:
+    """A new in-memory connection without DuckDB's progress bar: DuckDB writes it to
+    stdout (also when that is a file) for queries over 2 seconds, into the JSONL matches."""
+    con = duckdb.connect()
+    con.execute("SET enable_progress_bar = false")
+    return con
+
+
 class Dataset:
     """A DuckDB view (default name ``events``) over one or more files / globs."""
 
     def __init__(self, paths: Sequence[str], con: duckdb.DuckDBPyConnection | None = None, view: str = "events", fmt: str | None = None) -> None:
         if not paths:
             raise SigmaDuckError("no data paths given")
-        self.con = con if con is not None else duckdb.connect()
+        self.con = con if con is not None else _connect()
         self.view = view
         formats = {fmt or detect_format(p) for p in paths}
         if len(formats) != 1:
@@ -102,6 +112,7 @@ class RuleLoadFailure:
     path: str
     error: str
     feature: str | None = None
+    names: tuple[str, ...] = ()  # the rule's id and name, if the file could be read that far
 
 
 def iter_rule_files(paths: Iterable[str | Path]) -> Iterator[Path]:
@@ -115,23 +126,56 @@ def iter_rule_files(paths: Iterable[str | Path]) -> Iterator[Path]:
             raise SigmaDuckError(f"rule path {str(p)!r} does not exist")
 
 
-def load_rules(paths: Iterable[str | Path]) -> tuple[list[SigmaRule], list[RuleLoadFailure]]:
-    rules: list[SigmaRule] = []
-    failures: list[RuleLoadFailure] = []
+def iter_rules(paths: Iterable[str | Path]) -> Iterator[tuple[str, Any, Rule | SigmaDuckError]]:
+    """``(location, YAML document, its rule or the reason why it cannot be loaded)`` for
+    every document in the given files and directories. If a file is not valid YAML, there
+    is one item for it, without a document."""
     for f in iter_rule_files(paths):
         try:
-            rules.append(load_rule(f))
-        except UnsupportedFeature as e:
-            failures.append(RuleLoadFailure(str(f), str(e), e.feature))
+            docs = load_documents(f.read_text(encoding="utf-8"), str(f))
         except SigmaDuckError as e:
-            failures.append(RuleLoadFailure(str(f), str(e)))
+            yield str(f), None, e
+            continue
+        for i, doc in enumerate(docs, 1):
+            document = i if len(docs) > 1 else None
+            result: Rule | SigmaDuckError
+            try:
+                result = parse_document(doc, str(f), document)
+            except SigmaDuckError as e:
+                result = e
+            yield document_location(str(f), document), doc, result
+
+
+def load_failure(location: str, doc: Any, e: SigmaDuckError) -> RuleLoadFailure:
+    names = tuple(str(doc[k]) for k in ("id", "name") if doc.get(k) is not None) if isinstance(doc, dict) else ()
+    return RuleLoadFailure(location, str(e), e.feature if isinstance(e, UnsupportedFeature) else None, names)
+
+
+def load_rules(paths: Iterable[str | Path]) -> tuple[list[Rule], list[RuleLoadFailure]]:
+    """Every rule in the given files and directories, detection rules and correlation
+    rules. A file may hold several YAML documents; one that cannot be loaded does not
+    affect the others. References of correlations are resolved later, so the rules they
+    refer to may be in any of the files."""
+    rules: list[Rule] = []
+    failures: list[RuleLoadFailure] = []
+    for location, doc, result in iter_rules(paths):
+        if isinstance(result, SigmaDuckError):
+            failures.append(load_failure(location, doc, result))
+        else:
+            rules.append(result)
     return rules, failures
+
+
+def reference_rules(rules: Iterable[Rule], failures: Iterable[RuleLoadFailure] = ()) -> RuleSet:
+    """The rules that correlations can refer to. A reference to one of the ``failures``
+    of :func:`load_rules` is an error that says why the rule could not be loaded."""
+    return RuleSet(rules, {name: f.error for f in failures for name in f.names})
 
 
 @dataclass
 class RuleStatus:
-    rule: SigmaRule
-    status: str  # "run" | "skipped" | "unsupported" | "error"
+    rule: Rule
+    status: str  # "run" | "base" (only used by correlation rules) | "skipped" | "unsupported" | "error"
     reason: str = ""
     matches: int = 0
     missing_columns: list[str] = field(default_factory=list)
@@ -161,6 +205,25 @@ class AggregateMatch:
 
 
 @dataclass
+class CorrelationMatch:
+    """A group and time window for which a correlation rule matches.
+
+    ``window_start`` and ``window_end`` (UTC) are the times of its first and last event.
+    ``value`` is the count that the condition is about: events, distinct values or rules;
+    ``event_count`` and ``events_by_rule`` count the events in the window. ``group`` maps
+    the names in ``group-by`` to their values (empty without it)."""
+
+    rule: CorrelationRule
+    condition: str
+    group: dict[str, Any]
+    value: int
+    event_count: int
+    events_by_rule: dict[str, int]
+    window_start: Any
+    window_end: Any
+
+
+@dataclass
 class HuntResult:
     statuses: list[RuleStatus]
     load_failures: list[RuleLoadFailure]
@@ -175,14 +238,19 @@ class HuntResult:
         return [s for s in self.statuses if s.status == status]
 
 
-def compile_for_dataset(rules: Sequence[SigmaRule], dataset: Dataset, mapping: FieldMapping = IDENTITY) -> tuple[list[CompiledRule], list[RuleStatus]]:
-    """Compile every rule against the dataset's schema. Returns (runnable, statuses)."""
+def compile_for_dataset(
+    rules: Sequence[Rule], dataset: Dataset, mapping: FieldMapping = IDENTITY, references: RuleSet | None = None
+) -> tuple[list[CompiledRule | CompiledCorrelation], list[RuleStatus]]:
+    """Compile every rule against the dataset's schema. Returns (runnable, statuses).
+    Correlations can refer to the rules in ``references``, by default ``rules``."""
     compiler = Compiler(mapping, schema=dataset)
-    runnable: list[CompiledRule] = []
+    references = references or RuleSet(rules)
+    runnable: list[CompiledRule | CompiledCorrelation] = []
     statuses: list[RuleStatus] = []
     for r in rules:
+        c: CompiledRule | CompiledCorrelation
         try:
-            c = compiler.compile(r)
+            c = compile_correlation(compiler, references.resolve(r)) if isinstance(r, CorrelationRule) else compiler.compile(r)
         except LogSourceNotMapped as e:
             statuses.append(RuleStatus(r, "skipped", str(e)))
             continue
@@ -199,9 +267,6 @@ def compile_for_dataset(rules: Sequence[SigmaRule], dataset: Dataset, mapping: F
         runnable.append(c)
         statuses.append(RuleStatus(r, "run", missing_columns=missing))
     return runnable, statuses
-
-
-HIT_COLUMN = "__sigmaduck_rule_hits"
 
 
 def batch_query(compiled: Sequence[CompiledRule], view: str) -> SQL:
@@ -276,6 +341,12 @@ def aggregate_query(c: CompiledRule, view: str, prefilter: bool = True) -> SQL:
     return c.aggregate_query(view, rows=rows)
 
 
+def correlation_query(c: CompiledCorrelation, view: str, prefilter: bool = True) -> SQL:
+    """The query for a correlation rule. With ``prefilter``, the events of all its base
+    rules are selected like a :func:`prefilter_query`: log-source conditions first."""
+    return c.query(view, prefilter_query if prefilter else None)
+
+
 def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[str, Any]]:
     cols = [d[0] for d in cur.description or []]
     while True:
@@ -288,7 +359,7 @@ def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[
 
 def hunt(
     dataset: Dataset,
-    rules: Sequence[SigmaRule],
+    rules: Sequence[Rule],
     mapping: FieldMapping = IDENTITY,
     on_match: Callable[[Match], None] | None = None,
     mode: str = "batch",
@@ -296,14 +367,22 @@ def hunt(
     load_failures: Sequence[RuleLoadFailure] = (),
     prefilter: bool = True,
     on_aggregate: Callable[[AggregateMatch], None] | None = None,
+    on_correlation: Callable[[CorrelationMatch], None] | None = None,
+    library: Sequence[Rule] = (),
 ) -> HuntResult:
     """Run ``rules`` over ``dataset``. ``on_match`` is called once per (event, rule);
     ``on_aggregate`` once per group (and time window) reported by an aggregation rule
-    (``| count() by ...``). A rule's ``matches`` count is events or groups, respectively.
+    (``| count() by ...``); ``on_correlation`` once per match of a correlation rule. A
+    rule's ``matches`` count is events, groups or correlation matches, respectively.
+
+    Correlations can refer to rules in ``rules`` and in ``library``; those in ``library``
+    are not run on their own. Neither is a rule in ``rules`` that one of its correlations
+    refers to, unless the correlation says ``generate: true``: its status is ``base``.
 
     ``mode="batch"`` evaluates up to ``batch_size`` rules per table scan;
     ``mode="per-rule"`` issues one query per rule (useful for comparison/benchmarks).
-    Aggregation rules always run as one query each, after the other rules.
+    Aggregation and correlation rules always run as one query each, after the other
+    rules; a correlation evaluates all the rules it is built on in one scan.
 
     With ``prefilter`` (batch mode only), rules are grouped by log source and each
     scan checks the source condition once per row before evaluating the rules' own
@@ -313,9 +392,15 @@ def hunt(
     if mode not in ("batch", "per-rule"):
         raise ValueError(f"unknown mode {mode!r}")
     t0 = time.perf_counter()
-    runnable, statuses = compile_for_dataset(rules, dataset, mapping)
+    references = reference_rules([*rules, *library], load_failures)
+    runnable, statuses = compile_for_dataset(rules, dataset, mapping, references)
     status_of = {id(s.rule): s for s in statuses}
-    compiled = [c for c in runnable if c.aggregation is None]
+    for r in references.building_blocks(rules):
+        st = status_of.get(id(r))
+        if st is not None and st.status == "run":
+            st.status, st.reason = "base", "only used by correlation rules"
+    runnable = [c for c in runnable if status_of[id(c.rule)].status == "run"]
+    compiled = [c for c in runnable if isinstance(c, CompiledRule) and c.aggregation is None]
     queries = 0
     if mode == "per-rule":
         for c in compiled:
@@ -342,16 +427,29 @@ def hunt(
                     status_of[id(rule)].matches += 1
                     if on_match:
                         on_match(Match(rule, ev))
-    for c in runnable:
-        if c.aggregation is None:
+    filtered = prefilter and mode == "batch"
+    for a in runnable:
+        if isinstance(a, CompiledCorrelation) or a.aggregation is None:
             continue
-        q = aggregate_query(c, dataset.view, prefilter=prefilter and mode == "batch")
+        q = aggregate_query(a, dataset.view, filtered)
         cur = dataset.con.execute(q.text(), q.params())
         queries += 1
-        st = status_of[id(c.rule)]
+        st = status_of[id(a.rule)]
         for row in cur.fetchall():
             st.matches += 1
             if on_aggregate:
-                start, end, group, value, count = c.aggregation.unpack(row)
-                on_aggregate(AggregateMatch(c.rule, c.aggregation.spec.text, group, value, count, start, end))
+                start, end, group, value, count = a.aggregation.unpack(row)
+                on_aggregate(AggregateMatch(a.rule, a.aggregation.spec.text, group, value, count, start, end))
+    for k in runnable:
+        if not isinstance(k, CompiledCorrelation):
+            continue
+        q = correlation_query(k, dataset.view, filtered)
+        cur = dataset.con.execute(q.text(), q.params())
+        queries += 1
+        st = status_of[id(k.rule)]
+        for row in cur.fetchall():
+            st.matches += 1
+            if on_correlation:
+                start, end, group, value, count, by_rule = k.unpack(row)
+                on_correlation(CorrelationMatch(k.rule, k.rule.text, group, value, count, by_rule, start, end))
     return HuntResult(statuses, list(load_failures), time.perf_counter() - t0, queries)

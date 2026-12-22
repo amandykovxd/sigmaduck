@@ -10,7 +10,7 @@ from sigmaduck.coverage import run_coverage
 FIX = Path(__file__).parent / "fixtures" / "coverage"
 
 
-def test_outcomes_per_file() -> None:
+def test_outcomes_per_rule() -> None:
     report = run_coverage([FIX])
     by_file = {Path(o.path).name: (o.outcome, o.feature) for o in report.outcomes}
     assert by_file == {
@@ -20,13 +20,22 @@ def test_outcomes_per_file() -> None:
         "aggregation.yml": ("ok", None),
         "near.yml": ("unsupported", "aggregation:near"),
         "expand.yml": ("unsupported", "modifier:expand"),
-        "correlation.yml": ("unsupported", "correlation-rule"),
+        "correlation.yml (document 1)": ("ok", None),
+        "correlation.yml (document 2)": ("ok", None),
+        "correlation.yml (document 3)": ("ok", None),
+        "correlation.yml (document 4)": ("unsupported", "correlation:value_avg"),
+        # the other correlations have the problem of a rule they refer to
+        "correlation.yml (document 5)": ("unsupported", "aggregation:near"),
+        "correlation.yml (document 6)": ("sql-error", "duckdb:regex-rejected-by-re2"),
+        "correlation.yml (document 7)": ("invalid", "RuleReferenceError"),
+        "correlation.yml (document 8)": ("invalid", "RuleParseError"),
         "bad_condition.yml": ("invalid", "ConditionSyntaxError"),
         # compiles fine, but DuckDB's RE2 engine has no lookahead: caught by executing the SQL
         "re2_rejects.yml": ("sql-error", "duckdb:regex-rejected-by-re2"),
     }
-    assert report.total == 8
-    assert round(report.percent_ok, 2) == 37.5
+    assert report.total == 15
+    assert round(report.percent_ok, 2) == 40.0
+    assert report.correlation_rules == (7, 2)
 
 
 def test_no_execute_skips_duckdb_validation() -> None:
@@ -38,12 +47,20 @@ def test_cli_formats_and_threshold() -> None:
     out = io.StringIO()
     assert main(["coverage", "-r", str(FIX), "-f", "json"], out=out) == 0
     data = json.loads(out.getvalue())
-    assert data["total"] == 8 and data["ok"] == 3
-    assert data["failures_by_feature"]["aggregation:near"] == 1
+    assert data["total"] == 15 and data["ok"] == 6
+    assert data["correlation_rules"] == {"total": 7, "ok": 2}
+    assert data["failures_by_feature"]["aggregation:near"] == 2
     out = io.StringIO()
     assert main(["coverage", "-r", str(FIX), "-f", "markdown"], out=out) == 0
-    assert "**3 / 8 rules (37.50%) compiled and executed in DuckDB.**" in out.getvalue()
+    assert "**6 / 15 rules (40.00%) compiled and executed in DuckDB.**" in out.getvalue()
+    assert "Of these, 2 / 7 correlation rules." in out.getvalue()
     out = io.StringIO()
     assert main(["coverage", "-r", str(FIX)], out=out) == 0
-    assert out.getvalue().startswith("3/8 rules OK (37.50%)")
+    assert out.getvalue().startswith("6/15 rules OK (40.00%)\n  correlation  2/7 OK\n")
     assert main(["coverage", "-r", str(FIX), "--min-percent", "50"], out=io.StringIO()) == 1
+
+
+def test_no_line_about_correlation_rules_if_there_are_none() -> None:
+    report = run_coverage([FIX / "ok.yml"])
+    assert report.correlation_rules == (0, 0)
+    assert "correlation" not in report.to_text() + report.to_text(markdown=True)

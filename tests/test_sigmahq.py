@@ -4,6 +4,7 @@ checkout made by scripts/fetch_sigmahq.sh (the 'sigmahq' CI job does this)."""
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -20,6 +21,13 @@ def test_coverage_of_core_rules() -> None:
     # Measured 100% on the pinned commit; fail loudly if something regresses.
     assert report.percent_ok >= 99.0, report.to_text()
     assert report.count("sql-error") == 0, report.to_text()
+
+
+def test_no_correlation_rules() -> None:
+    """The README says that the pinned commit has no correlation rules. If this fails after
+    an update, run ``sigmaduck coverage`` on them and change the README."""
+    rules = [p for p in SIGMAHQ.rglob("*") if p.suffix in (".yml", ".yaml") and re.search(r"^\s*correlation\s*:", p.read_text(encoding="utf-8"), re.M)]
+    assert rules == []
 
 
 def test_regression_samples() -> None:

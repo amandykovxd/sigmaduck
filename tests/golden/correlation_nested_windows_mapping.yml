@@ -1,0 +1,43 @@
+title: Failed Logon
+name: failed_logon
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4625
+  condition: selection
+---
+title: Successful Logon
+name: successful_logon
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4624
+  condition: selection
+---
+title: Many Failed Logons
+name: many_failed_logons
+correlation:
+  type: event_count
+  rules:
+    - failed_logon
+  group-by:
+    - TargetUserName
+    - Computer
+  timespan: 5m
+  condition:
+    gte: 10
+---
+title: Many Failed Logons Followed by a Successful One
+correlation:
+  type: temporal_ordered
+  rules:
+    - many_failed_logons
+    - successful_logon
+  group-by:
+    - TargetUserName
+    - Computer
+  timespan: 5m

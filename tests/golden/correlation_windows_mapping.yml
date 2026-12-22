@@ -1,0 +1,23 @@
+title: Failed Logon
+name: failed_logon
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4625
+  filter:
+    TargetUserName|endswith: '$'
+  condition: selection and not filter
+---
+title: Failed Logons for Many Accounts from One Address
+correlation:
+  type: value_count
+  rules:
+    - failed_logon
+  group-by:
+    - IpAddress
+  timespan: 10m
+  condition:
+    field: TargetUserName
+    gte: 10

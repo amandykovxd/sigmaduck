@@ -183,11 +183,11 @@ def test_hunt_statuses_for_bad_rules(tmp_path: Path) -> None:
 def test_load_rules_reports_failures(tmp_path: Path) -> None:
     (tmp_path / "ok.yml").write_text(rule_yaml("s:\n  a: 1\ncondition: s"), encoding="utf-8")
     (tmp_path / "bad.yml").write_text("title: [", encoding="utf-8")
-    (tmp_path / "corr.yml").write_text("title: c\ncorrelation: {type: event_count}\n", encoding="utf-8")
+    (tmp_path / "filter.yml").write_text("title: f\nfilter: {rules: [x]}\n", encoding="utf-8")
     (tmp_path / "notes.txt").write_text("ignored", encoding="utf-8")
     rules, failures = load_rules([tmp_path])
     assert len(rules) == 1
-    assert sorted((Path(f.path).name, f.feature) for f in failures) == [("bad.yml", None), ("corr.yml", "correlation-rule")]
+    assert sorted((Path(f.path).name, f.feature) for f in failures) == [("bad.yml", None), ("filter.yml", "sigma-filter")]
     with pytest.raises(SigmaDuckError):
         load_rules([tmp_path / "missing"])
 
@@ -226,6 +226,17 @@ def test_dataset_path_with_quote_is_escaped(tmp_path: Path) -> None:
     d.mkdir()
     (d / "e.jsonl").write_text(json.dumps({"x": 1}) + "\n", encoding="utf-8")
     assert Dataset([str(d / "e.jsonl")]).count() == 1
+
+
+def test_no_progress_bar_on_own_connections(tmp_path: Path) -> None:
+    # DuckDB prints the bar to stdout, where it would end up between the JSONL lines
+    p = tmp_path / "e.jsonl"
+    p.write_text(json.dumps({"x": 1}) + "\n", encoding="utf-8")
+    setting = "SELECT current_setting('enable_progress_bar')"
+    assert Dataset([str(p)]).con.execute(setting).fetchall() == [(False,)]
+    con = duckdb.connect()  # a caller's connection keeps its settings
+    con.execute("SET enable_progress_bar = true")
+    assert Dataset([str(p)], con=con).con.execute(setting).fetchall() == [(True,)]
 
 
 def test_from_relation() -> None:

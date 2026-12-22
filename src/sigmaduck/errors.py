@@ -19,6 +19,10 @@ class ConditionSyntaxError(RuleParseError):
     """The ``condition`` expression could not be parsed."""
 
 
+class RuleReferenceError(RuleParseError):
+    """A correlation rule refers to a rule that is missing or ambiguous, or to itself."""
+
+
 class MappingError(SigmaDuckError):
     """The field-mapping configuration is invalid."""
 

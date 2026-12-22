@@ -245,6 +245,7 @@ class SourcePart:
     condition: _Expr
     body: _Expr
     aggregate: AggregateColumns | None = None  # aggregation rules only
+    entry: SourceMapping | None = None  # the mapping's log-source entry
 
     def condition_sql(self) -> SQL:
         return _render_flat(_coalesce(self.condition))
@@ -277,14 +278,22 @@ class CompiledAggregation:
         return start, end, group, row[i], row[i + 1]
 
 
-# Internal column names of the aggregation query (prefixed so they cannot clash with
-# columns of the data).
+# Internal column names (prefixed so they cannot clash with columns of the data): the
+# rules that matched a row, then those of the aggregation query.
+HIT_COLUMN = "__sigmaduck_rule_hits"
 WINDOW_COLUMN = "__sigmaduck_window"
 GROUP_COLUMN = "__sigmaduck_group"
 VALUE_COLUMN = "__sigmaduck_value"
 PART_FLAG = "__sigmaduck_part_{}"
 # Time windows are consecutive intervals of length `timeframe`, counted from the Unix epoch.
 EPOCH = "TIMESTAMP '1970-01-01 00:00:00'"
+
+
+class ColumnUse(Protocol):
+    """Collects the columns that a compiled rule refers to."""
+
+    columns: set[ColumnPath]
+    missing_columns: set[ColumnPath]  # not in the data
 
 
 @dataclass
@@ -503,7 +512,7 @@ class Compiler:
                 if (spec.group_by is not None and cols.group is None) or (timeframe is not None and timestamp is None):
                     matched = _FALSE  # no group-by value or no event time: never part of a group
             if matched != _FALSE:
-                out.parts.append(SourcePart(src.name, cond, body, cols))
+                out.parts.append(SourcePart(src.name, cond, body, cols, src))
             per_source.append(matched)
             out.sources.append(src.name)
         out.expr = _or(per_source)
@@ -516,20 +525,28 @@ class Compiler:
         (None if the data has no such column)."""
         if rule.timeframe is None:
             return None, None
-        seconds = parse_timeframe(rule.timeframe)
+        return parse_timeframe(rule.timeframe), self.event_time("timeframe", rule.timeframe, out)
+
+    def event_time(self, key: str, value: str, used: ColumnUse) -> SQL | None:
+        """The event time as a UTC ``TIMESTAMP`` expression, for a rule with ``key: value``
+        (a timeframe or timespan). None if the data has no such column."""
         path = self.mapping.timestamp
         if path is None:
-            raise UnsupportedFeature(
-                "timeframe-without-timestamp", f"timeframe {rule.timeframe} needs the event time: set 'timestamp' in the mapping or pass --timestamp"
-            )
-        out.columns.add(path)
-        ctype = self.column_type(path)
-        if ctype is None:
-            out.missing_columns.add(path)
-            return seconds, None
-        return seconds, _timestamp_expr(column_ref(path), ctype)
+            raise UnsupportedFeature(f"{key}-without-timestamp", f"{key} {value} needs the event time: set 'timestamp' in the mapping or pass --timestamp")
+        col = self.column(path, used)
+        return None if col is None else _timestamp_expr(*col)
 
     # -- schema helpers ------------------------------------------------------------------
+
+    def column(self, path: ColumnPath, used: ColumnUse) -> tuple[str, str] | None:
+        """Quoted reference and type of a column that a rule uses, None if the data has
+        no such column."""
+        used.columns.add(path)
+        ctype = self.column_type(path)
+        if ctype is None:
+            used.missing_columns.add(path)
+            return None
+        return column_ref(path), ctype
 
     def column_type(self, path: ColumnPath) -> str | None:
         """Type of a column; VARCHAR when compiling without a schema."""
@@ -593,13 +610,7 @@ class _Ctx:
         )
 
     def _aggregate_column(self, sigma_field: str) -> tuple[str, str] | None:
-        path = self.resolve(sigma_field)
-        self.out.columns.add(path)
-        ctype = self.c.column_type(path)
-        if ctype is None:
-            self.out.missing_columns.add(path)
-            return None
-        return column_ref(path), ctype
+        return self.c.column(self.resolve(sigma_field), self.out)
 
     # -- detection items ---------------------------------------------------------------
 

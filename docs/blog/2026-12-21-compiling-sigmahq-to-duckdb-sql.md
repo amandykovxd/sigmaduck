@@ -310,7 +310,8 @@ valid Sigma, and 3 multi-document rules.
   NULL.
 - Base64 modifiers match case-sensitively, a deliberate deviation, since base64 is
   case-sensitive.
-- No correlation rules, no Sigma filters, no pySigma processing pipelines.
+- No Sigma filters, no pySigma processing pipelines. (Correlation rules were added after
+  this post, with sliding windows: see the [README](../../README.md#correlation-rules).)
 - There is no differential test against pySigma output yet. Only the positive samples
   check behaviour against SigmaHQ.
 
@@ -323,7 +324,7 @@ git clone https://github.com/amandykovxd/sigmaduck && cd sigmaduck
 python3.12 -m venv .venv && . .venv/bin/activate  # any Python 3.10 or newer
 pip install -e .
 
-# the bundled examples: 7 rules, 23 events
+# the bundled examples
 sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows -f table
 sigmaduck compile -m windows examples/rules/proc_encoded_powershell.yml
 

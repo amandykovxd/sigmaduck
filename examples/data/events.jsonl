@@ -21,3 +21,4 @@
 {"Channel": "Security", "EventID": 4625, "TimeCreated": "2026-12-01 08:59:10.000", "TargetUserName": "j.doe", "LogonType": 3, "IpAddress": "10.20.4.17", "Computer": "WS-0142.corp.example", "RecordId": 21}
 {"Channel": "Security", "EventID": 4625, "TimeCreated": "2026-12-01 08:59:20.000", "TargetUserName": "j.doe", "LogonType": 3, "IpAddress": "10.20.4.17", "Computer": "WS-0142.corp.example", "RecordId": 22}
 {"Channel": "Security", "EventID": 4625, "TimeCreated": "2026-12-01 08:59:31.000", "TargetUserName": "j.doe", "LogonType": 3, "IpAddress": "10.20.4.17", "Computer": "WS-0142.corp.example", "RecordId": 23}
+{"Channel": "Security", "EventID": 4624, "TimeCreated": "2026-12-01 09:43:02.700", "TargetUserName": "c.lee", "LogonType": 3, "IpAddress": "10.20.4.99", "Computer": "WS-0142.corp.example", "RecordId": 24}

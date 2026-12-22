@@ -70,24 +70,41 @@ class SigmaRule:
     source: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
     timeframe: str | None = None  # detection.timeframe as written, e.g. "5m"
+    name: str | None = None  # what correlation rules can refer to, besides the id
+    document: int | None = None  # position in a file with several YAML documents, from 1
 
     @property
     def display_id(self) -> str:
         return self.id or self.title
 
+    @property
+    def location(self) -> str:
+        return document_location(self.source, self.document)
+
+
+def document_location(source: str | None, document: int | None) -> str:
+    """Where a rule comes from, for messages: the file, and the document in it."""
+    return (source or "<rule>") + ("" if document is None else f" (document {document})")
+
 
 _NON_SEARCH_KEYS = frozenset({"condition", "timeframe"})
+_DOCUMENT_ACTIONS = ("global", "reset", "repeat")
 _TIMEFRAME_RE = re.compile(r"^(\d+)([smhd])$")
 _TIMEFRAME_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+MAX_TIMEFRAME = 365_250 * 86_400  # seconds
 
 
-def parse_timeframe(text: str) -> int:
-    """A ``timeframe`` in seconds. The spec's format is a number followed by a
-    lowercase unit: ``s``, ``m``, ``h`` or ``d`` (``30s``, ``5m``, ``24h``, ``7d``)."""
+def parse_timeframe(text: str, key: str = "timeframe") -> int:
+    """A ``timeframe`` (or a correlation's ``timespan``) in seconds. The spec's format is
+    a number followed by a lowercase unit: ``s``, ``m``, ``h`` or ``d`` (``30s``, ``5m``,
+    ``24h``, ``7d``)."""
     m = _TIMEFRAME_RE.match(text.strip())
     if m is None or int(m.group(1)) == 0:
-        raise RuleParseError(f"invalid timeframe {text!r}: expected a positive number followed by s, m, h or d, e.g. 5m")
-    return int(m.group(1)) * _TIMEFRAME_UNITS[m.group(2)]
+        raise RuleParseError(f"invalid {key} {text!r}: expected a positive number followed by s, m, h or d, e.g. 5m")
+    seconds = int(m.group(1)) * _TIMEFRAME_UNITS[m.group(2)]
+    if seconds > MAX_TIMEFRAME:  # DuckDB could not add it to a time
+        raise RuleParseError(f"invalid {key} {text!r}: longer than 1000 years")
+    return seconds
 
 
 def _parse_item(key: str, value: Any, where: str) -> DetectionItem:
@@ -150,11 +167,11 @@ def parse_rule(doc: Any, source: str | None = None) -> SigmaRule:
     if not isinstance(doc, dict):
         raise RuleParseError(f"{where}: rule is not a YAML mapping")
     if "correlation" in doc:
-        raise UnsupportedFeature("correlation-rule")
+        raise UnsupportedFeature("correlation-rule", "a correlation is loaded together with the rules it refers to, see load_rules")
     if "filter" in doc and "detection" not in doc:
         raise UnsupportedFeature("sigma-filter")
-    if doc.get("action") in ("global", "reset", "repeat"):
-        raise UnsupportedFeature("multi-document-rule")
+    if doc.get("action") in _DOCUMENT_ACTIONS:
+        raise UnsupportedFeature("multi-document-rule", "documents combined with 'action'")
     title = doc.get("title")
     if not isinstance(title, str) or not title:
         raise RuleParseError(f"{where}: missing title")
@@ -191,18 +208,30 @@ def parse_rule(doc: Any, source: str | None = None) -> SigmaRule:
         source=source,
         raw=doc,
         timeframe=timeframe,
+        name=_opt_str(doc, "name"),
     )
 
 
-def load_rule_text(text: str, source: str | None = None) -> SigmaRule:
+def load_documents(text: str, source: str | None = None) -> list[Any]:
+    """The YAML documents of a rule file. Several documents are independent rules (a
+    correlation and the rules it refers to, usually); the older format where they are
+    combined with ``action: global`` is not supported."""
     try:
         docs = [d for d in yaml.safe_load_all(text) if d is not None]
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, ValueError) as e:  # ValueError: an impossible date
         raise RuleParseError(f"{source or '<rule>'}: invalid YAML: {e}") from e
     if not docs:
         raise RuleParseError(f"{source or '<rule>'}: empty file")
+    if any(isinstance(d, dict) and d.get("action") in _DOCUMENT_ACTIONS for d in docs):
+        raise UnsupportedFeature("multi-document-rule", "documents combined with 'action'")
+    return docs
+
+
+def load_rule_text(text: str, source: str | None = None) -> SigmaRule:
+    """The one detection rule in a YAML text."""
+    docs = load_documents(text, source)
     if len(docs) > 1:
-        raise UnsupportedFeature("multi-document-rule")
+        raise UnsupportedFeature("multi-document-rule", "a file with several rules, see load_rules")
     return parse_rule(docs[0], source)
 
 

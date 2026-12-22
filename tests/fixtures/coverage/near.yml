@@ -1,4 +1,5 @@
 title: near
+name: near
 logsource: {}
 detection:
   a: {x: 1}

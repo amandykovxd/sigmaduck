@@ -1,2 +1,28 @@
-title: corr
-correlation: {type: event_count, rules: [x]}
+title: correlation of a rule in another file and one in this file
+name: burst
+correlation: {type: event_count, rules: [ok, local], group-by: [User], timespan: 5m, condition: {gte: 10}}
+---
+title: detection rule in this file
+name: local
+logsource: {}
+detection:
+  sel: {A: 1}
+  condition: sel
+---
+title: correlation of a correlation
+correlation: {type: temporal_ordered, rules: [burst, local], group-by: [User], timespan: 10m}
+---
+title: type that is not supported
+correlation: {type: value_avg, rules: [local], timespan: 5m, condition: {field: Bytes, gte: 10}}
+---
+title: the rule it refers to is not supported
+correlation: {type: event_count, rules: [local, near], timespan: 5m, condition: {gte: 10}}
+---
+title: a regular expression in the rule it refers to is rejected
+correlation: {type: event_count, rules: [re2_rejects], timespan: 5m, condition: {gte: 10}}
+---
+title: refers to a rule that does not exist
+correlation: {type: event_count, rules: [nope], timespan: 5m, condition: {gte: 10}}
+---
+title: not a valid correlation
+correlation: {type: event_count, rules: [local]}
