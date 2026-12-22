@@ -29,6 +29,7 @@ from .errors import MappingError, RuleParseError, SigmaDuckError, UnsupportedFea
 from .mapping import IDENTITY, ColumnPath, FieldMapping, SourceMapping
 from .rule import AllOf, AnyOf, DetectionItem, Scalar, SearchNode, SigmaRule, parse_timeframe
 from .sql import FALSE, SQL, TRUE, Param, ParamValue, column_ref, quote_ident
+from .utc import in_utc
 from .values import SigmaString, Wildcard, b64, b64_offsets, encode_text
 
 # ---------------------------------------------------------------------------------
@@ -73,13 +74,15 @@ def _as_text(col: str, ctype: str) -> str:
     JSON-typed columns (DuckDB's read_json picks JSON when a key has mixed types
     across records) are unwrapped with json_extract_string so the JSON string
     ``"abc"`` compares as ``abc``, not with its quotes.
+
+    Times with a time zone are in UTC, or the text would depend on the machine.
     """
     t = ctype.upper()
     if t == "VARCHAR":
         return col
     if t == "JSON":
         return f"json_extract_string({col}, '$')"
-    return f"CAST({col} AS VARCHAR)"
+    return f"CAST({in_utc(col, ctype).sql} AS VARCHAR)"
 
 
 def _is_numeric_type(t: str | None) -> bool:
@@ -257,11 +260,13 @@ class SourcePart:
 @dataclass(frozen=True)
 class CompiledAggregation:
     """The aggregation of a compiled rule. ``timeframe`` is in seconds; ``timestamp``
-    is the event time as a UTC ``TIMESTAMP`` expression (both only with a timeframe)."""
+    is the event time as a UTC ``TIMESTAMP`` expression (both only with a timeframe).
+    ``group_type`` is the DuckDB type of the group-by value."""
 
     spec: Aggregation
     timeframe: int | None = None
     timestamp: SQL | None = None
+    group_type: str = "VARCHAR"
 
     def unpack(self, row: Sequence[Any]) -> tuple[Any, Any, dict[str, Any], Any, Any]:
         """``(window_start, window_end, group, value, event_count)`` from a row of
@@ -273,7 +278,7 @@ class CompiledAggregation:
             start, end, i = row[0], row[1], 2
         group: dict[str, Any] = {}
         if self.spec.group_by is not None:
-            group[self.spec.group_by] = row[i]
+            group[self.spec.group_by] = in_utc("", self.group_type).read(row[i])
             i += 1
         return start, end, group, row[i], row[i + 1]
 
@@ -409,7 +414,7 @@ class CompiledRule:
             w = quote_ident(WINDOW_COLUMN)
             select += [SQL(f"{w} AS window_start"), SQL(f"{w} + to_seconds(", Param(a.timeframe), ") AS window_end")]
         if spec.group_by is not None:
-            select.append(SQL(f"{quote_ident(GROUP_COLUMN)} AS {quote_ident(spec.group_by)}"))
+            select.append(SQL(f"{in_utc(quote_ident(GROUP_COLUMN), a.group_type).sql} AS {quote_ident(spec.group_by)}"))
         select += [SQL(f"{agg} AS value"), SQL("count(*) AS event_count")]
         out = SQL("SELECT\n", SQL.join(",\n", (SQL("  ", s) for s in select)), "\nFROM (\n", rel, "\n)")
         having = SQL(f"{agg} {spec.op} ", Param(spec.value))
@@ -436,11 +441,17 @@ def _parenthesized(expr: _Expr) -> SQL:
     return flat if isinstance(expr, _Op) else SQL("(", flat, ")")
 
 
+def _value_type(cols: Iterable[tuple[str, str] | None]) -> str:
+    """The type for the values of a field: that of its columns, or text if they disagree."""
+    types = {c[1].upper(): c[1] for c in cols if c is not None}
+    return next(iter(types.values())) if len(types) == 1 and "JSON" not in types else "VARCHAR"
+
+
 def _aggregate_exprs(cols: Sequence[tuple[str, str] | None], numeric: bool) -> list[SQL]:
     """Per-part expressions for a group-by or aggregated field. Numeric aggregates
     (sum/min/max/avg) read the field as DOUBLE (text that is not a number is NULL).
-    Otherwise values keep their type, unless the parts disagree on it, then all are text."""
-    types = {c[1].upper() for c in cols if c is not None}
+    Otherwise all values have the :func:`_value_type`."""
+    text = _value_type(cols) == "VARCHAR"
     out: list[SQL] = []
     for c in cols:
         if c is None:
@@ -449,7 +460,7 @@ def _aggregate_exprs(cols: Sequence[tuple[str, str] | None], numeric: bool) -> l
         col, ctype = c
         if numeric:
             out.append(SQL(f"TRY_CAST({col if _is_numeric_type(ctype) else _as_text(col, ctype)} AS DOUBLE)"))
-        elif len(types) > 1 or ctype.upper() == "JSON":
+        elif text:
             out.append(SQL(_as_text(col, ctype)))
         else:
             out.append(SQL(col))
@@ -529,7 +540,8 @@ class Compiler:
             out.sources.append(src.name)
         out.expr = _or(per_source)
         if spec is not None:
-            out.aggregation = CompiledAggregation(spec, timeframe, timestamp)
+            group_type = _value_type(p.aggregate.group for p in out.parts if p.aggregate is not None)
+            out.aggregation = CompiledAggregation(spec, timeframe, timestamp, group_type)
         return out
 
     def _timeframe(self, rule: SigmaRule, out: CompiledRule) -> tuple[int | None, SQL | None]:
@@ -800,7 +812,7 @@ class _Ctx:
         for part in _TIME_PARTS:
             if part in mods:
                 num = self._number(v, part)
-                ts = col if ctype.upper().startswith(("TIMESTAMP", "DATE")) else f"TRY_CAST({as_text} AS TIMESTAMP)"
+                ts = in_utc(col, ctype).sql if ctype.upper().startswith(("TIMESTAMP", "DATE")) else f"TRY_CAST({as_text} AS TIMESTAMP)"
                 return _Leaf(SQL(f"date_part('{part}', {ts}) = ", Param(num)))
         if "fieldref" in mods:
             return self._fieldref(as_text, v, mods)

@@ -159,6 +159,13 @@ $ sigmaduck hunt -r examples/rules -d examples/data/events.jsonl -m windows --le
 ```
 
 (Shortened; the real line includes every column, `null` where the event has no value.)
+
+Times with a time zone are written in UTC with the offset, `2026-12-01T09:00:00+00:00`,
+whatever the time zone of the machine, and rules see them in UTC too. Times without one get
+no offset. In JSONL files, DuckDB decides which is which: version 2 reads ISO 8601 text with
+`Z` or an offset as a time with a time zone, version 1 leaves it as text or converts it to
+UTC and drops the offset, depending on the release and the format.
+
 An aggregation rule reports one line per group and time window instead, after the
 event matches:
 
@@ -369,7 +376,7 @@ favour wider batches; `--batch-size` lets you try.
 | `\|cidr` | IPv4: octet-prefix tests; IPv6: address text expanded in SQL, groups compared | no `inet` extension needed; text must be a plain address (no `::ffff:1.2.3.4`, no `%zone`) |
 | `\|fieldref` (`\|contains` etc.) | column-to-column comparison | |
 | `\|expand` | values from `placeholders:` in the mapping | unsupported without them |
-| `\|minute` ... `\|year` | `date_part(..., TRY_CAST(col AS TIMESTAMP))` | |
+| `\|minute` ... `\|year` | `date_part(..., TRY_CAST(col AS TIMESTAMP))` | in UTC if the time has a time zone |
 | keyword lists | substring search over `keyword_fields`, or every VARCHAR column | `\|all` keywords may be found in different columns |
 | `not selection` | | every detection item is `coalesce(..., FALSE)`, so a missing/NULL field doesn't match and `not` does |
 | a field the data doesn't have | `FALSE` | reported by `compile --data` and `hunt -v` |
