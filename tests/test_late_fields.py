@@ -176,6 +176,26 @@ def test_hunt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert found[0] == found[1]
 
 
+@pytest.mark.parametrize("kind", ["lines", "array", "array of lines", "indented"])
+def test_formats(tmp_path: Path, small: None, kind: str) -> None:
+    """DuckDB before 1.3 is told if each line is an event, because it is slow otherwise."""
+    events = [A, A, {**A, "ImagePath": "x"}]
+    lines = "\n".join(json.dumps(event) for event in events)
+    text = {
+        "lines": lines,
+        "array": json.dumps(events),
+        "array of lines": f"[{lines}]".replace("}\n", "},\n"),
+        "indented": "\n".join(json.dumps(event, indent=1) for event in events),
+    }[kind]
+    (tmp_path / "lines.json").write_text(lines, encoding="utf-8")
+    (tmp_path / "other.json").write_text(text, encoding="utf-8")
+    for name, found in (("other.json", 1), ("*.json", 2)):
+        log = str(tmp_path / name)
+        ds = Dataset([log])
+        assert told(ds) and ("newline_delimited" in view(ds)) == (kind == "lines" and duckdb.__version__ < "1.3")
+        assert matches(tmp_path, log, "ImagePath") == found
+
+
 def test_in_one_of_many_files(tmp_path: Path, small: None) -> None:
     """DuckDB has an option for the number of files that it looks at, 32 by default."""
     for i in range(41):

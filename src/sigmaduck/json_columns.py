@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import tempfile
 from collections.abc import Sequence
+from contextlib import suppress
 from functools import cached_property
 from pathlib import Path
 
@@ -48,6 +49,10 @@ class JsonLog:
         sample_size = self.sample_size or SAMPLE_SIZE
         view = f"read_json({self.files}, union_by_name = true, sample_size = {sample_size})"
         sampled = self._detect(self.files, sample_size)
+        if duckdb.__version__ < "1.3":  # it reads a file with only one thread if it is not told the format
+            lines = self.files.removesuffix("'auto'") + "'newline_delimited'"
+            with suppress(duckdb.Error):
+                self.files = lines if self._detect(lines, sample_size) == sampled else self.files
         objects = any("(" in ctype for ctype in sampled.values())  # they can have ids as keys
         if self.sample_size is None and objects and self._keys_per_byte() > MAX_KEYS:
             self.sample_size = SAMPLE_SIZE
