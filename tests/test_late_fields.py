@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import statistics
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from sigmaduck.engine import Dataset
 
 from .conftest import EXAMPLES, rule_yaml
 from .test_cli import run
-from .test_empty_key import Event, folders, read, write
+from .test_empty_key import Event, folders, read, with_empty_key, write
 
 A = {"EventID": 1, "Time": "2026-12-01T09:00:00Z"}
 
@@ -38,22 +39,26 @@ def told(ds: Dataset) -> bool:
     return re.search(r"\bcolumns\W+=", view(ds)) is not None
 
 
-def matches(tmp_path: Path, data: str, *columns: str) -> int:
+def matches(tmp_path: Path, data: str, *columns: str, options: tuple[str, ...] = ()) -> int:
     """The number of matches of one rule for each column, which must have the value x."""
     rules, mapping = tmp_path / "rules", tmp_path / "mapping.yml"
     rules.mkdir(exist_ok=True)
     for i in range(len(columns)):
         (rules / f"{i}.yml").write_text(rule_yaml(f"s: {{field{i}: x}}\ncondition: s"), encoding="utf-8")
     mapping.write_text(json.dumps({"fields": {f"field{i}": column.split(".") for i, column in enumerate(columns)}}), encoding="utf-8")
-    rc, out = run("hunt", "-r", str(rules), "-d", data, "-m", str(mapping))
+    rc, out = run("hunt", "-r", str(rules), "-d", data, "-m", str(mapping), *options)
     assert rc == 0
     return len(out.splitlines())
 
 
-def test_after_20480_events(tmp_path: Path) -> None:
+def test_after_20480_events(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     log = write(tmp_path / "log.jsonl", *[A] * 20_480, {**A, "ImagePath": "x"})
     assert [name for name, *_ in duckdb.execute(f"DESCRIBE SELECT * FROM '{log}'").fetchall()] == list(A)  # else SAMPLE_SIZE is wrong
     assert matches(tmp_path, log, "ImagePath") == 1
+    assert matches(tmp_path, log, "ImagePath", options=("--sample-size", "20481")) == 1
+    assert "warning" not in capsys.readouterr().err
+    assert matches(tmp_path, log, "ImagePath", options=("--sample-size", "20480")) == 0
+    assert "warning: no rule found the columns it needs. Columns in the first 20,480 events of each file: EventID, Time\n" in capsys.readouterr().err
 
 
 def check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *events: Event) -> dict[str, str]:
@@ -247,10 +252,55 @@ def test_names_that_duckdb_cannot_have(tmp_path: Path, small: None, late: Event)
     assert matches(tmp_path, log, "ImagePath", "s.User") == 2
 
 
+def test_too_many_different_keys(tmp_path: Path, small: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """DuckDB would take too long to look at all events, so the columns come from the sample."""
+    log = write(tmp_path / "log.jsonl", *({**A, "User": "x", "ids": {f"id{i}": 1}} for i in range(9)), {"ImagePath": "x"})
+    keys_per_byte = 14 / statistics.mean(len(line) for line in Path(log).read_text(encoding="utf-8").splitlines())
+    warning = "warning: 2 rules need columns that are not in the first 2 events of each file (see --sample-size), 2 of them were skipped\n"
+    high, low = keys_per_byte * 1.001, keys_per_byte * 0.999
+    for most, options, found in ((high, (), 10), (low, (), 9), (low, ("--sample-size", "9"), 9), (low, ("--sample-size", "10"), 10)):
+        monkeypatch.setattr(json_columns, "MAX_KEYS", most)
+        assert matches(tmp_path, log, "User", "ImagePath", "nowhere", options=options) == found
+        err = capsys.readouterr().err
+        assert "skipped 1," in err if found == 10 else "skipped 2," in err
+        assert ("warning" in err) == (most == low) and (warning in err) == (most == low and options == ())
+
+
 def test_too_many_columns(tmp_path: Path, small: None) -> None:
     """The columns of the sample are better than one column of maps."""
     ds = Dataset([write(tmp_path / "log.jsonl", {"a": 1}, {"a": 1}, {f"k{i}": 1 for i in range(10_001)})])
     assert not told(ds) and ds.sample_size == 2 and ds.columns == [("a", "BIGINT")]
+
+
+def test_null_in_the_sample(tmp_path: Path) -> None:
+    """DuckDB 2 would read all later values as null, without a warning."""
+    early, late = {"a": None, "s": {"a": None}}, {"a": "x", "s": {"a": "x"}}
+    for name, events in {"log": [early, late], "empty": [with_empty_key(early), late]}.items():
+        assert matches(tmp_path, write(tmp_path / f"{name}.jsonl", *events), "a", "s.a", options=("--sample-size", "1")) == 2
+
+
+def test_sample_size(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    log = write(tmp_path / "log.jsonl", A, {"ImagePath": "x"})
+    rule = tmp_path / "rule.yml"
+    rule.write_text(rule_yaml("s: {ImagePath: x}\ncondition: s"), encoding="utf-8")
+    two = tmp_path / "two.yml"
+    two.write_text(rule_yaml("a: {ImagePath: x}\nb: {EventID: 1}\ncondition: a or b"), encoding="utf-8")
+    for options, found in ((("--sample-size", "1"), 1), ((), 2)):
+        out = run("hunt", "-r", str(two), "-d", log, *options)[1]
+        warning = "warning: 1 rules need columns that are not in the first 1 events of each file (see --sample-size), 0 of them were skipped\n"
+        assert len(out.splitlines()) == found and (warning in capsys.readouterr().err) == (found == 1)
+    missing = "-- columns not in the first 1 events of each file (treated as no match): ImagePath\n"
+    assert missing in run("compile", str(rule), "-d", log, "--sample-size", "1")[1]
+    assert "-- columns not in" not in run("compile", str(rule), "-d", log)[1]
+    for size in ("0", "-1"):
+        assert run("hunt", "-r", str(rule), "-d", log, "--sample-size", size) == (2, "")
+        assert f"error: the sample size must be at least 1, not {size}\n" in capsys.readouterr().err
+    parquet = str(tmp_path / "log.parquet")
+    con = duckdb.connect()
+    con.execute(f"COPY (SELECT * FROM '{log}') TO '{parquet}'")
+    con.execute(f"CREATE TABLE t AS FROM '{log}'")
+    assert Dataset([log], sample_size=1).sample_size == 1
+    assert Dataset([parquet], sample_size=1).sample_size is None and Dataset.from_relation(con, "t").sample_size is None
 
 
 @pytest.mark.parametrize("key", ["", "x"])

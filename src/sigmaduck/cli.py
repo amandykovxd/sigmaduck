@@ -20,8 +20,9 @@ from .compiler import CompiledRule, Compiler
 from .correlation import CorrelationRule, Rule
 from .correlation_sql import CompiledCorrelation, compile_correlation
 from .coverage import run_coverage
-from .engine import AggregateMatch, CorrelationMatch, Dataset, Match, hunt, load_rules, reference_rules, regex_errors
+from .engine import NO_COLUMNS, AggregateMatch, CorrelationMatch, Dataset, Match, hunt, load_rules, reference_rules, regex_errors
 from .errors import SigmaDuckError
+from .json_columns import SAMPLE_SIZE
 from .mapping import IDENTITY, FieldMapping, builtin_mappings, load_mapping
 
 
@@ -49,9 +50,14 @@ def _title(rule: Rule) -> str:
     return rule.title + (f" ({rule.id})" if rule.id else "")
 
 
+def _sample(dataset: Dataset) -> str:
+    """The events that the columns come from, unless these are all events."""
+    return f"the first {dataset.sample_size:,} events of each file" if dataset.sample_size else ""
+
+
 def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
     mapping = _mapping(ns.mapping, ns.timestamp)
-    schema = Dataset(ns.data) if ns.data else None
+    schema = Dataset(ns.data, sample_size=ns.sample_size) if ns.data else None
     con = schema.con if schema is not None else duckdb.connect()
     compiler = Compiler(mapping, schema=schema, keyword_fields=[(k,) for k in ns.keyword_field] if ns.keyword_field else None)
     rules: list[Rule] = []
@@ -93,7 +99,8 @@ def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
             window = f", in fixed {compiled.rule.timeframe} windows from 1970-01-01 00:00 UTC" if agg.timeframe is not None else ""
             out.write(_comment(f"aggregation: {agg.spec.text}{window}; one row per group"))
         if compiled.missing_columns:
-            out.write(_comment("columns not in data (treated as no match): " + ", ".join(".".join(p) for p in sorted(compiled.missing_columns))))
+            where = (schema and _sample(schema)) or "data"
+            out.write(_comment(f"columns not in {where} (treated as no match): " + ", ".join(".".join(p) for p in sorted(compiled.missing_columns))))
         if ns.params:
             out.write(q.text() + ";\n")
             out.write("-- params: " + json.dumps(q.params(), ensure_ascii=False) + "\n")
@@ -115,7 +122,7 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
         loaded, rules = rules, []
         for r in loaded:  # a correlation can refer to rules of any level
             (rules if r.level in order and order.index(r.level) >= floor else library).append(r)
-    dataset = Dataset(ns.data)
+    dataset = Dataset(ns.data, sample_size=ns.sample_size)
     sink = open(ns.output, "w", encoding="utf-8") if ns.output else out  # noqa: SIM115
     counts: dict[str, int] = {}
 
@@ -190,10 +197,14 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
         f"errors {len(res.by_status('error'))}, unparseable files {len(res.load_failures)}",
         file=err,
     )
+    sample = _sample(dataset)
     if res.no_columns_found:
         names = ", ".join(name if name.isprintable() else repr(name) for name, _ in dataset.columns)
-        found = "The data has no events" if dataset.is_empty() else f"Columns in the data: {names if len(names) <= 500 else names[:500] + ' ...'}"
+        found = "The data has no events" if dataset.is_empty() else f"Columns in {sample or 'the data'}: {names if len(names) <= 500 else names[:500] + ' ...'}"
         print(f"[sigmaduck] warning: no rule found the columns it needs. {found}", file=err)
+    elif sample and (missing := [s for s in res.statuses if s.missing_columns]):
+        skipped = sum(s.reason == NO_COLUMNS for s in missing)
+        print(f"[sigmaduck] warning: {len(missing)} rules need columns that are not in {sample} (see --sample-size), {skipped} of them were skipped", file=err)
     for s in res.statuses:
         if s.status == "error" or (ns.verbose and s.status != "run"):
             print(f"  {s.status:11s} {s.rule.location}: {s.reason}", file=err)
@@ -224,6 +235,10 @@ def cmd_mappings(ns: argparse.Namespace, out: TextIO) -> int:
 
 TIMESTAMP_HELP = "column with the event time, for aggregation timeframes and correlations (overrides the mapping)"
 LIBRARY_HELP = "rule file or directory that correlation rules can refer to; its rules are not run on their own (repeatable)"
+SAMPLE_SIZE_HELP = (
+    "take the columns of JSON logs from the first N events of each file: faster, but misses fields that appear later "
+    f"(default: from all events, or the first {SAMPLE_SIZE:,} if a log has so many different keys that it would take more than about 10 s per GB)"
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -235,6 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("rules", nargs="+", help="rule file(s); rules that a correlation refers to are not printed on their own")
     c.add_argument("--mapping", "-m", help="mapping YAML file or built-in name (see 'sigmaduck mappings')")
     c.add_argument("--data", "-d", action="append", help="compile against the schema of these files (column types, missing columns)")
+    c.add_argument("--sample-size", type=int, metavar="N", help=SAMPLE_SIZE_HELP)
     c.add_argument("--table", default="events", help="table name used in FROM (default: events)")
     c.add_argument("--keyword-field", action="append", help="column(s) searched by keyword detections")
     c.add_argument("--timestamp", help=TIMESTAMP_HELP)
@@ -245,6 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
     h = sub.add_parser("hunt", help="run rules over JSONL / Parquet files")
     h.add_argument("--rules", "-r", action="append", required=True, help="rule file or directory (repeatable)")
     h.add_argument("--data", "-d", action="append", required=True, help="data file or glob, .parquet / .jsonl / .ndjson / .json (repeatable)")
+    h.add_argument("--sample-size", type=int, metavar="N", help=SAMPLE_SIZE_HELP)
     h.add_argument("--mapping", "-m", help="mapping YAML file or built-in name")
     h.add_argument("--timestamp", help=TIMESTAMP_HELP)
     h.add_argument("--library", "-l", action="append", default=[], help=LIBRARY_HELP)

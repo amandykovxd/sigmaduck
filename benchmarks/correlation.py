@@ -105,13 +105,16 @@ def main() -> None:
         parquet, data = data, data.with_suffix(".jsonl")
         if not data.exists():
             duckdb.connect().execute(f"COPY (SELECT * FROM '{parquet}') TO '{data}' (FORMAT json)")
-    ds = Dataset([str(data)])
+    con = duckdb.connect()
     if ns.threads:
-        ds.con.execute(f"SET threads = {ns.threads}")
+        con.execute(f"SET threads = {ns.threads}")
+    t0 = time.perf_counter()
+    ds = Dataset([str(data)], con)
+    opened = time.perf_counter() - t0
     compiler = Compiler(replace(load_mapping("windows"), timestamp=("UtcTime",)), schema=ds)
     threads = ds.con.execute("SELECT current_setting('threads')").fetchall()[0][0]
     print(f"machine: {machine()}, {threads} DuckDB threads")
-    print(f"{ns.events:,} events, {ns.format}, {data.stat().st_size / 2**20:,.0f} MiB, best of {ns.repeat}")
+    print(f"{ns.events:,} events, {ns.format}, {data.stat().st_size / 2**20:,.0f} MiB, opened in {opened:.2f} s, best of {ns.repeat}")
 
     def run(rule_text: str) -> tuple[list[float], int, int]:
         """Best time of each way and of the window functions, number of events and matches."""

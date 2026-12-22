@@ -191,6 +191,15 @@ If no rule found the columns it needs, `hunt` prints a warning with the columns 
 A rule with an error, for example a regular expression that DuckDB rejects, is always
 listed, and all other rules still run.
 
+JSON logs are read once before the first rule runs, because a field can appear for the first
+time in the last event. That took 4.2 s for 1.7 GB with 3 threads on the machine of the
+[benchmark](#benchmark), about 2.4 s per GB
+(`python benchmarks/correlation.py --events 3000000 --format jsonl --threads 3`), and takes
+longer if a log has hundreds of different fields. `--sample-size 20480` looks only at the first
+20,480 events of each file, as DuckDB does on its own. Rules that need a later field are then
+skipped or find less, with a warning. That is the default for a log with so many different
+keys, for example ids, that it would take more than about 10 s per GB to read them all.
+
 ### `coverage`: what compiles, what doesn't, and why
 
 ```text

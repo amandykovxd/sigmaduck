@@ -40,6 +40,9 @@ All notable changes to this project are documented here. The format follows
   without running them.
 - `hunt` prints a warning if no rule found the columns it needs, with the columns in the
   data ([#32](https://github.com/amandykovxd/sigmaduck/pull/32)).
+- `--sample-size N` for `hunt` and `compile` takes the columns of JSON logs from the first N
+  events of each file. That is faster on large logs, but misses fields that appear later.
+  `hunt` prints a warning if rules need other columns.
 
 ### Changed
 - `coverage` reports `near` aggregations as `aggregation:near`; other aggregations are
