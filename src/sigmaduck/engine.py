@@ -11,9 +11,10 @@ from typing import Any
 import duckdb
 
 from .compiler import CompiledRule, Compiler, LogSourceNotMapped
+from .correlation import CorrelationRule, Rule, parse_document
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping
-from .rule import SigmaRule, load_rule
+from .rule import SigmaRule, document_location, load_documents
 from .sql import SQL, column_ref, literal, quote_ident
 
 PARQUET_EXT = (".parquet", ".parq", ".pq")
@@ -110,6 +111,7 @@ class RuleLoadFailure:
     path: str
     error: str
     feature: str | None = None
+    names: tuple[str, ...] = ()  # the rule's id and name, if the file could be read that far
 
 
 def iter_rule_files(paths: Iterable[str | Path]) -> Iterator[Path]:
@@ -123,22 +125,36 @@ def iter_rule_files(paths: Iterable[str | Path]) -> Iterator[Path]:
             raise SigmaDuckError(f"rule path {str(p)!r} does not exist")
 
 
-def load_rules(paths: Iterable[str | Path]) -> tuple[list[SigmaRule], list[RuleLoadFailure]]:
-    rules: list[SigmaRule] = []
+def load_rules(paths: Iterable[str | Path]) -> tuple[list[Rule], list[RuleLoadFailure]]:
+    """Every rule in the given files and directories, detection rules and correlation
+    rules. A file may hold several YAML documents; one that cannot be loaded does not
+    affect the others. References of correlations are resolved later, so the rules they
+    refer to may be in any of the files."""
+    rules: list[Rule] = []
     failures: list[RuleLoadFailure] = []
+
+    def failure(where: str, e: SigmaDuckError, doc: Any = None) -> None:
+        names = tuple(str(doc[k]) for k in ("id", "name") if doc.get(k) is not None) if isinstance(doc, dict) else ()
+        failures.append(RuleLoadFailure(where, str(e), e.feature if isinstance(e, UnsupportedFeature) else None, names))
+
     for f in iter_rule_files(paths):
         try:
-            rules.append(load_rule(f))
-        except UnsupportedFeature as e:
-            failures.append(RuleLoadFailure(str(f), str(e), e.feature))
+            docs = load_documents(f.read_text(encoding="utf-8"), str(f))
         except SigmaDuckError as e:
-            failures.append(RuleLoadFailure(str(f), str(e)))
+            failure(str(f), e)
+            continue
+        for i, doc in enumerate(docs, 1):
+            document = i if len(docs) > 1 else None
+            try:
+                rules.append(parse_document(doc, str(f), document))
+            except SigmaDuckError as e:
+                failure(document_location(str(f), document), e, doc)
     return rules, failures
 
 
 @dataclass
 class RuleStatus:
-    rule: SigmaRule
+    rule: Rule
     status: str  # "run" | "skipped" | "unsupported" | "error"
     reason: str = ""
     matches: int = 0
@@ -183,12 +199,15 @@ class HuntResult:
         return [s for s in self.statuses if s.status == status]
 
 
-def compile_for_dataset(rules: Sequence[SigmaRule], dataset: Dataset, mapping: FieldMapping = IDENTITY) -> tuple[list[CompiledRule], list[RuleStatus]]:
+def compile_for_dataset(rules: Sequence[Rule], dataset: Dataset, mapping: FieldMapping = IDENTITY) -> tuple[list[CompiledRule], list[RuleStatus]]:
     """Compile every rule against the dataset's schema. Returns (runnable, statuses)."""
     compiler = Compiler(mapping, schema=dataset)
     runnable: list[CompiledRule] = []
     statuses: list[RuleStatus] = []
     for r in rules:
+        if isinstance(r, CorrelationRule):
+            statuses.append(RuleStatus(r, "unsupported", str(UnsupportedFeature("correlation-rule"))))
+            continue
         try:
             c = compiler.compile(r)
         except LogSourceNotMapped as e:
@@ -296,7 +315,7 @@ def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[
 
 def hunt(
     dataset: Dataset,
-    rules: Sequence[SigmaRule],
+    rules: Sequence[Rule],
     mapping: FieldMapping = IDENTITY,
     on_match: Callable[[Match], None] | None = None,
     mode: str = "batch",
