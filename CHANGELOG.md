@@ -29,12 +29,28 @@ All notable changes to this project are documented here. The format follows
   line per group and window. Mappings take a `timestamp:` column (`TimeCreated` in
   `windows`), and `compile` and `hunt` a `--timestamp` option. On the pinned SigmaHQ
   commit, 73 of the 87 rules in `unsupported/` now run (27 before).
+- Correlation rules (#11), version 2.1.0 of the specification: `event_count`,
+  `value_count`, `temporal` and `temporal_ordered` with `group-by`, `timespan`, all
+  `condition` operators, `aliases` and `generate`, and correlations of correlations. Time
+  windows slide. `hunt` writes one JSON line per match with the group, the window and the
+  counts. The metric types (`value_sum`, `value_avg`, `value_percentile`) are reported as
+  unsupported.
+- Files with several rules (`---`), and references between rules by name or id. The new
+  `--library` option of `compile` and `hunt` adds rules that correlations can refer to
+  without running them.
 
 ### Changed
 - `coverage` reports `near` aggregations as `aggregation:near`; other aggregations are
   no longer unsupported.
+- `coverage` counts rules instead of files, and correlation rules separately.
+- Rules that a correlation refers to are not reported on their own, unless it says
+  `generate: true`. The summary of `hunt` counts them.
 
 ### Fixed
 - NUL characters in the human-readable (inlined) SQL.
 - `hunt` output was mixed with DuckDB's progress bar when a query took more than 2
   seconds and the matches went to stdout, which broke some JSON lines.
+- `compile` prints text from a rule, such as its title, on one line of the SQL comment. A
+  title with a line break could add SQL to the output.
+- An impossible date in a rule file, or a `timeframe` too long for DuckDB, ended `hunt`
+  with an exception. Now it is an error of that rule.
