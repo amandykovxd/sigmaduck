@@ -11,7 +11,8 @@ from typing import Any
 import duckdb
 
 from .compiler import HIT_COLUMN, CompiledRule, Compiler, LogSourceNotMapped
-from .correlation import CorrelationRule, Rule, parse_document
+from .correlation import CorrelationRule, Rule, RuleSet, parse_document
+from .correlation_sql import CompiledCorrelation, compile_correlation
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping
 from .rule import SigmaRule, document_location, load_documents
@@ -155,7 +156,7 @@ def load_rules(paths: Iterable[str | Path]) -> tuple[list[Rule], list[RuleLoadFa
 @dataclass
 class RuleStatus:
     rule: Rule
-    status: str  # "run" | "skipped" | "unsupported" | "error"
+    status: str  # "run" | "base" (only used by correlation rules) | "skipped" | "unsupported" | "error"
     reason: str = ""
     matches: int = 0
     missing_columns: list[str] = field(default_factory=list)
@@ -185,6 +186,25 @@ class AggregateMatch:
 
 
 @dataclass
+class CorrelationMatch:
+    """A group and time window for which a correlation rule matches.
+
+    ``window_start`` and ``window_end`` (UTC) are the times of its first and last event.
+    ``value`` is the count that the condition is about: events, distinct values or rules;
+    ``event_count`` and ``events_by_rule`` count the events in the window. ``group`` maps
+    the names in ``group-by`` to their values (empty without it)."""
+
+    rule: CorrelationRule
+    condition: str
+    group: dict[str, Any]
+    value: int
+    event_count: int
+    events_by_rule: dict[str, int]
+    window_start: Any
+    window_end: Any
+
+
+@dataclass
 class HuntResult:
     statuses: list[RuleStatus]
     load_failures: list[RuleLoadFailure]
@@ -199,17 +219,19 @@ class HuntResult:
         return [s for s in self.statuses if s.status == status]
 
 
-def compile_for_dataset(rules: Sequence[Rule], dataset: Dataset, mapping: FieldMapping = IDENTITY) -> tuple[list[CompiledRule], list[RuleStatus]]:
-    """Compile every rule against the dataset's schema. Returns (runnable, statuses)."""
+def compile_for_dataset(
+    rules: Sequence[Rule], dataset: Dataset, mapping: FieldMapping = IDENTITY, references: RuleSet | None = None
+) -> tuple[list[CompiledRule | CompiledCorrelation], list[RuleStatus]]:
+    """Compile every rule against the dataset's schema. Returns (runnable, statuses).
+    Correlations can refer to the rules in ``references``, by default ``rules``."""
     compiler = Compiler(mapping, schema=dataset)
-    runnable: list[CompiledRule] = []
+    references = references or RuleSet(rules)
+    runnable: list[CompiledRule | CompiledCorrelation] = []
     statuses: list[RuleStatus] = []
     for r in rules:
-        if isinstance(r, CorrelationRule):
-            statuses.append(RuleStatus(r, "unsupported", str(UnsupportedFeature("correlation-rule"))))
-            continue
+        c: CompiledRule | CompiledCorrelation
         try:
-            c = compiler.compile(r)
+            c = compile_correlation(compiler, references.resolve(r)) if isinstance(r, CorrelationRule) else compiler.compile(r)
         except LogSourceNotMapped as e:
             statuses.append(RuleStatus(r, "skipped", str(e)))
             continue
@@ -300,6 +322,12 @@ def aggregate_query(c: CompiledRule, view: str, prefilter: bool = True) -> SQL:
     return c.aggregate_query(view, rows=rows)
 
 
+def correlation_query(c: CompiledCorrelation, view: str, prefilter: bool = True) -> SQL:
+    """The query for a correlation rule. With ``prefilter``, the events of all its base
+    rules are selected like a :func:`prefilter_query`: log-source conditions first."""
+    return c.query(view, prefilter_query if prefilter else None)
+
+
 def _rows(cur: duckdb.DuckDBPyConnection, chunk: int = 10_000) -> Iterator[dict[str, Any]]:
     cols = [d[0] for d in cur.description or []]
     while True:
@@ -320,14 +348,22 @@ def hunt(
     load_failures: Sequence[RuleLoadFailure] = (),
     prefilter: bool = True,
     on_aggregate: Callable[[AggregateMatch], None] | None = None,
+    on_correlation: Callable[[CorrelationMatch], None] | None = None,
+    library: Sequence[Rule] = (),
 ) -> HuntResult:
     """Run ``rules`` over ``dataset``. ``on_match`` is called once per (event, rule);
     ``on_aggregate`` once per group (and time window) reported by an aggregation rule
-    (``| count() by ...``). A rule's ``matches`` count is events or groups, respectively.
+    (``| count() by ...``); ``on_correlation`` once per match of a correlation rule. A
+    rule's ``matches`` count is events, groups or correlation matches, respectively.
+
+    Correlations can refer to rules in ``rules`` and in ``library``; those in ``library``
+    are not run on their own. Neither is a rule that a correlation refers to, unless the
+    correlation says ``generate: true``: its status is ``base``.
 
     ``mode="batch"`` evaluates up to ``batch_size`` rules per table scan;
     ``mode="per-rule"`` issues one query per rule (useful for comparison/benchmarks).
-    Aggregation rules always run as one query each, after the other rules.
+    Aggregation and correlation rules always run as one query each, after the other
+    rules; a correlation evaluates all the rules it is built on in one scan.
 
     With ``prefilter`` (batch mode only), rules are grouped by log source and each
     scan checks the source condition once per row before evaluating the rules' own
@@ -337,9 +373,16 @@ def hunt(
     if mode not in ("batch", "per-rule"):
         raise ValueError(f"unknown mode {mode!r}")
     t0 = time.perf_counter()
-    runnable, statuses = compile_for_dataset(rules, dataset, mapping)
+    known = list({id(r): r for r in (*rules, *library)}.values())
+    references = RuleSet(known, {name: f.error for f in load_failures for name in f.names})
+    runnable, statuses = compile_for_dataset(rules, dataset, mapping, references)
     status_of = {id(s.rule): s for s in statuses}
-    compiled = [c for c in runnable if c.aggregation is None]
+    for r in references.building_blocks(known):
+        st = status_of.get(id(r))
+        if st is not None and st.status == "run":
+            st.status, st.reason = "base", "only used by correlation rules"
+    runnable = [c for c in runnable if status_of[id(c.rule)].status == "run"]
+    compiled = [c for c in runnable if isinstance(c, CompiledRule) and c.aggregation is None]
     queries = 0
     if mode == "per-rule":
         for c in compiled:
@@ -366,16 +409,29 @@ def hunt(
                     status_of[id(rule)].matches += 1
                     if on_match:
                         on_match(Match(rule, ev))
-    for c in runnable:
-        if c.aggregation is None:
+    filtered = prefilter and mode == "batch"
+    for a in runnable:
+        if isinstance(a, CompiledCorrelation) or a.aggregation is None:
             continue
-        q = aggregate_query(c, dataset.view, prefilter=prefilter and mode == "batch")
+        q = aggregate_query(a, dataset.view, filtered)
         cur = dataset.con.execute(q.text(), q.params())
         queries += 1
-        st = status_of[id(c.rule)]
+        st = status_of[id(a.rule)]
         for row in cur.fetchall():
             st.matches += 1
             if on_aggregate:
-                start, end, group, value, count = c.aggregation.unpack(row)
-                on_aggregate(AggregateMatch(c.rule, c.aggregation.spec.text, group, value, count, start, end))
+                start, end, group, value, count = a.aggregation.unpack(row)
+                on_aggregate(AggregateMatch(a.rule, a.aggregation.spec.text, group, value, count, start, end))
+    for k in runnable:
+        if not isinstance(k, CompiledCorrelation):
+            continue
+        q = correlation_query(k, dataset.view, filtered)
+        cur = dataset.con.execute(q.text(), q.params())
+        queries += 1
+        st = status_of[id(k.rule)]
+        for row in cur.fetchall():
+            st.matches += 1
+            if on_correlation:
+                start, end, group, value, count, by_rule = k.unpack(row)
+                on_correlation(CorrelationMatch(k.rule, k.rule.text, group, value, count, by_rule, start, end))
     return HuntResult(statuses, list(load_failures), time.perf_counter() - t0, queries)
