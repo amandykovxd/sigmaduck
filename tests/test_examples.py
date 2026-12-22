@@ -26,12 +26,13 @@ EXPECTED_GROUPS = {
 }
 # Correlation rule: (window start and end, group, rules, events, events per rule). At
 # 09:41:40.250 the fourth account is tried, which is password spraying, and this still
-# holds at 09:42:15; the logon follows at 09:43:02.700.
+# holds at 09:42:15; the logon follows at 09:43:02.700. Compared in whole seconds, because
+# DuckDB before 1.3 reads ".250" in a JSON file as 250 microseconds.
 EXPECTED_CORRELATIONS = {
     "Password Spraying Followed By A Logon": [
         (
-            dt.datetime(2026, 12, 1, 9, 41, 40, 250_000),
-            dt.datetime(2026, 12, 1, 9, 43, 2, 700_000),
+            dt.datetime(2026, 12, 1, 9, 41, 40),
+            dt.datetime(2026, 12, 1, 9, 43, 2),
             {"IpAddress": "10.20.4.99"},
             2,
             3,
@@ -57,7 +58,8 @@ def test_example_hunt() -> None:
         groups.setdefault(m.rule.title, []).append((m.window_start, m.group, m.value, m.event_count))
 
     def on_correlation(m: CorrelationMatch) -> None:
-        correlations.setdefault(m.rule.title, []).append((m.window_start, m.window_end, m.group, m.value, m.event_count, m.events_by_rule))
+        start, end = (t.replace(microsecond=0) for t in (m.window_start, m.window_end))
+        correlations.setdefault(m.rule.title, []).append((start, end, m.group, m.value, m.event_count, m.events_by_rule))
 
     for mode, prefilter in (("batch", True), ("batch", False), ("per-rule", False)):
         got.clear()

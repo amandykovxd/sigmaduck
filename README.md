@@ -549,6 +549,9 @@ python benchmarks/correlation.py --events 1000000 --format jsonl --threads 3
 - The windows of legacy aggregations are fixed, not sliding (see
   [Aggregations](#aggregations)), and a mapping has one timestamp column for all its log
   sources.
+- DuckDB before 1.3 reads milliseconds in JSON files as microseconds (`40.250` as
+  `40.000250`), so time windows can be off by up to a second there. Parquet files are not
+  affected.
 - Correlations have not been checked against SigmaHQ rules or samples, because there are
   none yet. The tests compare the SQL with a second implementation in Python, which has the
   same reading of the specification.
