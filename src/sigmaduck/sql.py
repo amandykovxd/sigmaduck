@@ -11,7 +11,32 @@ import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
+from .errors import RuleParseError
+
 ParamValue = str | int | float | bool | None
+
+# DuckDB binds a Python int as HUGEINT (signed 128-bit); anything outside it is rejected
+# when the query runs, which would end the whole hunt.
+_INT128_MIN = -(1 << 127)
+_INT128_MAX = (1 << 127) - 1
+
+
+def check_bindable(value: ParamValue) -> None:
+    """Raise :class:`RuleParseError` for a value DuckDB cannot bind as a parameter.
+
+    Such a value makes only the rule that holds it an error, as a rejected regular
+    expression is (the compiler runs this for every value, so the query never fails)."""
+    if isinstance(value, int) and not isinstance(value, bool) and not _INT128_MIN <= value <= _INT128_MAX:
+        raise RuleParseError("integer is outside the range of 128-bit integers (-2^127 to 2^127-1), which DuckDB cannot compare with")
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            bad = next(c for c in value if "\ud800" <= c <= "\udfff")
+            raise RuleParseError(
+                f"text contains the lone surrogate U+{ord(bad):04X}: an escaped emoji pair such as \\ud83d\\ude00 "
+                "is not valid text on its own; write the character itself"
+            ) from None
 
 
 @dataclass(frozen=True)
@@ -19,6 +44,9 @@ class Param:
     """A bound value. Rendered as ``?`` or, for display, as an escaped literal."""
 
     value: ParamValue
+
+    def __post_init__(self) -> None:
+        check_bindable(self.value)
 
 
 Fragment = str | Param

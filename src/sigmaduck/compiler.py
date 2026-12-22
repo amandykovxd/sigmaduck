@@ -28,7 +28,7 @@ from .condition import Aggregation, And, CondNode, Ident, Not, OfPattern, Or, pa
 from .errors import MappingError, RuleParseError, SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping, SourceMapping
 from .rule import AllOf, AnyOf, DetectionItem, Scalar, SearchNode, SigmaRule, parse_timeframe
-from .sql import FALSE, SQL, TRUE, Param, ParamValue, column_ref, quote_ident
+from .sql import FALSE, SQL, TRUE, Param, ParamValue, check_bindable, column_ref, quote_ident
 from .values import SigmaString, Wildcard, b64, b64_offsets, encode_text
 
 # ---------------------------------------------------------------------------------
@@ -507,6 +507,8 @@ class Compiler:
         if aggs and len(conds) > 1:
             raise UnsupportedFeature("aggregation-in-condition-list")
         spec = aggs[0] if aggs else None
+        if spec is not None:
+            check_bindable(spec.value)  # bound later, by the aggregation query, not here
         sources = self.mapping.sources_for(rule.logsource)
         if not sources:
             raise LogSourceNotMapped(f"no mapping for log source {rule.logsource} in mapping {self.mapping.name!r}")
