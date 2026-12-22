@@ -33,10 +33,7 @@ def check_bindable(value: ParamValue) -> None:
             value.encode("utf-8")
         except UnicodeEncodeError:
             bad = next(c for c in value if "\ud800" <= c <= "\udfff")
-            raise RuleParseError(
-                f"text contains the lone surrogate U+{ord(bad):04X}: an escaped emoji pair such as \\ud83d\\ude00 "
-                "is not valid text on its own; write the character itself"
-            ) from None
+            raise RuleParseError(f"text contains the lone surrogate U+{ord(bad):04X}, which is only one half of a character") from None
 
 
 @dataclass(frozen=True)

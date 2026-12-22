@@ -201,19 +201,25 @@ def test_a_regex_that_duckdb_rejects_is_an_error_of_that_rule(dataset: Dataset, 
 
 @pytest.mark.parametrize(("mode", "prefilter"), [("batch", True), ("batch", False), ("per-rule", True)])
 def test_values_duckdb_cannot_bind_are_an_error_of_that_rule(dataset: Dataset, mode: str, prefilter: bool) -> None:
-    """An integer outside 128 bits and a lone surrogate (an escaped emoji pair) cannot be
-    bound by DuckDB. Only the rules holding them are errors; the other rules still run."""
+    """An integer outside 128 bits and a lone surrogate (half of an escaped emoji) cannot
+    be bound by DuckDB. Only the rules holding them are errors; the other rules still run.
+    The complete pair is read as the emoji."""
     big = "170141183460469231731687303715884105728"  # 2^127
     too_small = "-170141183460469231731687303715884105729"  # -2^127 - 1
     surrogates = r'"\ud83d\ude00"'
+    half = r'"\ud83d"'
+    emoji = {
+        "emoji_contains": f"s:\n  CommandLine|contains: {surrogates}\ncondition: s",
+        "emoji_re": f"s:\n  CommandLine|re: {surrogates}\ncondition: s",
+    }
     rejected = {
         "huge_eq": ("s:\n  EventID: " + big + "\ncondition: s", "integer is outside the range of 128-bit integers"),
         "tiny_gt": ("s:\n  EventID|gt: " + too_small + "\ncondition: s", "integer is outside the range of 128-bit integers"),
         "huge_count": ("s:\n  EventID: 1\ncondition: s | count() > " + big, "integer is outside the range of 128-bit integers"),
-        "emoji_contains": (f"s:\n  CommandLine|contains: {surrogates}\ncondition: s", "lone surrogate U+D83D"),
-        "emoji_re": (f"s:\n  CommandLine|re: {surrogates}\ncondition: s", "lone surrogate U+D83D"),
+        "half_contains": (f"s:\n  CommandLine|contains: {half}\ncondition: s", "lone surrogate U+D83D"),
+        "half_re": (f"s:\n  CommandLine|re: {half}\ncondition: s", "lone surrogate U+D83D"),
     }
-    first, *others = _rules()
+    first, *others = [*_rules(), *(load_rule_text(rule_yaml(d).replace("title: test", f"title: {name}")) for name, d in emoji.items())]
     rules = [first, *(load_rule_text(rule_yaml(d).replace("title: test", f"title: {name}")) for name, (d, _) in rejected.items()), *others]
     got: dict[str, list[int]] = {}
     res = hunt(dataset, rules, mode=mode, prefilter=prefilter, on_match=lambda m: got.setdefault(m.rule.title, []).append(m.event["id"]))
@@ -222,7 +228,7 @@ def test_values_duckdb_cannot_bind_are_an_error_of_that_rule(dataset: Dataset, m
     assert errors.keys() == rejected.keys()
     for name, (_, reason) in rejected.items():
         assert reason in errors[name], (name, errors[name])
-    assert {c.rule.title for c in compile_for_dataset(rules, dataset)[0]} == set(EXPECTED)
+    assert {c.rule.title for c in compile_for_dataset(rules, dataset)[0]} == {*EXPECTED, *emoji}
 
 
 def test_a_rejected_regex_in_a_part_that_cannot_match(dataset: Dataset) -> None:

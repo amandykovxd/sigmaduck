@@ -46,7 +46,7 @@ from typing import Any
 import yaml
 
 from .errors import MappingError, RuleParseError
-from .rule import AllOf, LogSource, _parse_map
+from .rule import AllOf, LogSource, YamlLoader, _parse_map
 
 ColumnPath = tuple[str, ...]
 
@@ -212,7 +212,7 @@ def load_mapping(name_or_path: str | Path) -> FieldMapping:
         text = res.read_text(encoding="utf-8")
         where = f"builtin:{name_or_path}"
     try:
-        doc = yaml.safe_load(text)
+        doc = yaml.load(text, Loader=YamlLoader)  # noqa: S506 - it is a SafeLoader
     except yaml.YAMLError as e:
         raise MappingError(f"{where}: invalid YAML: {e}") from e
     return parse_mapping(doc, where)

@@ -212,12 +212,20 @@ def parse_rule(doc: Any, source: str | None = None) -> SigmaRule:
     )
 
 
+class YamlLoader(yaml.SafeLoader):
+    """PyYAML's safe loader, except for characters that are escaped in two parts, as in
+    JSON: it reads ``"\\ud83d\\ude00"`` as an emoji, not as two halves that are no text."""
+
+    def construct_scalar(self, node: Any) -> Any:
+        return super().construct_scalar(node).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
 def load_documents(text: str, source: str | None = None) -> list[Any]:
     """The YAML documents of a rule file. Several documents are independent rules (a
     correlation and the rules it refers to, usually); the older format where they are
     combined with ``action: global`` is not supported."""
     try:
-        docs = [d for d in yaml.safe_load_all(text) if d is not None]
+        docs = [d for d in yaml.load_all(text, Loader=YamlLoader) if d is not None]
     except (yaml.YAMLError, ValueError) as e:  # ValueError: an impossible date
         raise RuleParseError(f"{source or '<rule>'}: invalid YAML: {e}") from e
     if not docs:
