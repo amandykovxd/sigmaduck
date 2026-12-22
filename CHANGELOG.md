@@ -36,3 +36,5 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - NUL characters in the human-readable (inlined) SQL.
+- `hunt` output was mixed with DuckDB's progress bar when a query took more than 2
+  seconds and the matches went to stdout, which broke some JSON lines.

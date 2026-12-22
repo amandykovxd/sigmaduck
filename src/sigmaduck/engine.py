@@ -30,13 +30,21 @@ def detect_format(path: str) -> str:
     raise SigmaDuckError(f"cannot infer format of {path!r}; use .parquet, .jsonl, .ndjson or .json")
 
 
+def _connect() -> duckdb.DuckDBPyConnection:
+    """A new in-memory connection without DuckDB's progress bar: DuckDB writes it to
+    stdout (also when that is a file) for queries over 2 seconds, into the JSONL matches."""
+    con = duckdb.connect()
+    con.execute("SET enable_progress_bar = false")
+    return con
+
+
 class Dataset:
     """A DuckDB view (default name ``events``) over one or more files / globs."""
 
     def __init__(self, paths: Sequence[str], con: duckdb.DuckDBPyConnection | None = None, view: str = "events", fmt: str | None = None) -> None:
         if not paths:
             raise SigmaDuckError("no data paths given")
-        self.con = con if con is not None else duckdb.connect()
+        self.con = con if con is not None else _connect()
         self.view = view
         formats = {fmt or detect_format(p) for p in paths}
         if len(formats) != 1:

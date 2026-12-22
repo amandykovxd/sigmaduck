@@ -228,6 +228,17 @@ def test_dataset_path_with_quote_is_escaped(tmp_path: Path) -> None:
     assert Dataset([str(d / "e.jsonl")]).count() == 1
 
 
+def test_no_progress_bar_on_own_connections(tmp_path: Path) -> None:
+    # DuckDB prints the bar to stdout, where it would end up between the JSONL lines
+    p = tmp_path / "e.jsonl"
+    p.write_text(json.dumps({"x": 1}) + "\n", encoding="utf-8")
+    setting = "SELECT current_setting('enable_progress_bar')"
+    assert Dataset([str(p)]).con.execute(setting).fetchall() == [(False,)]
+    con = duckdb.connect()  # a caller's connection keeps its settings
+    con.execute("SET enable_progress_bar = true")
+    assert Dataset([str(p)], con=con).con.execute(setting).fetchall() == [(True,)]
+
+
 def test_from_relation() -> None:
     con = duckdb.connect()
     con.execute("CREATE TABLE t AS SELECT 'C:\\a\\cmd.exe' AS Image")
