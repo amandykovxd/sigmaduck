@@ -47,6 +47,9 @@ All notable changes to this project are documented here. The format follows
   `generate: true`. The summary of `hunt` counts them.
 - `hunt` lists rules with errors on stderr, with the file and the reason. Before, that
   needed `-v`.
+- `hunt` writes times with a time zone in UTC with the offset, `2026-12-01T09:00:00+00:00`,
+  and rules see them in UTC. Before, both depended on the time zone of the machine, for
+  example `2026-12-01T14:00:00+05:00`. The Python API returns `datetime` values in UTC.
 
 ### Fixed
 - NUL characters in the human-readable (inlined) SQL.
@@ -63,3 +66,7 @@ All notable changes to this project are documented here. The format follows
 - An event with a time close to the first or last one that DuckDB can store ended `hunt`
   with an exception if a rule had a `timeframe`. Events outside the years 1 to 9999 are
   now left out, as in correlations.
+- `hunt` ended with "Required module 'pytz' failed to import" at the first match in data
+  with such times, with every DuckDB version before 2.0.1 (#25). Fixed in
+  [#28](https://github.com/amandykovxd/sigmaduck/pull/28), thanks to
+  [@jay23606](https://github.com/jay23606).
