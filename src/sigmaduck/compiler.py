@@ -103,6 +103,14 @@ def _number_param(n: int | float, ctype: str) -> Param:
     return Param(float(n)) if too_long else param
 
 
+def sum_of(terms: Sequence[SQL]) -> SQL:
+    """``a + b + ...``, in groups: a sum is as deep as it is long, and DuckDB rejects
+    expressions with more than 1000 levels."""
+    while len(terms) > 100:
+        terms = [SQL("(", SQL.join(" + ", terms[i : i + 100]), ")") for i in range(0, len(terms), 100)]
+    return SQL.join(" + ", terms)
+
+
 # ---------------------------------------------------------------------------------
 # Boolean expression tree (lets us fold constants and pretty-print)
 
@@ -651,7 +659,7 @@ class _Ctx:
             return _or(subs)
         if node.count > len(subs):
             return _FALSE
-        summed = SQL.join(" + ", (SQL("CAST(", _render_flat(s), " AS INTEGER)") for s in subs))
+        summed = sum_of([SQL("CAST(", _render_flat(s), " AS INTEGER)") for s in subs])
         return _Leaf(SQL("(", summed, f" >= {node.count})"), nullable=False)
 
     def search(self, node: SearchNode) -> _Expr:

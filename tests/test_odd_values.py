@@ -15,9 +15,11 @@ import yaml
 
 from sigmaduck import IDENTITY, load_rules_text
 from sigmaduck.cli import main
+from sigmaduck.compiler import sum_of
 from sigmaduck.engine import Dataset, hunt
 from sigmaduck.mapping import FieldMapping, load_mapping, parse_mapping
 from sigmaduck.rule import YamlLoader
+from sigmaduck.sql import SQL
 
 from .conftest import MatchFn, rule_yaml
 
@@ -313,6 +315,27 @@ def test_a_log_with_a_name_that_sql_cannot_quote(tmp_path: Path) -> None:
     """Keywords are searched in all other columns."""
     lines = cli(tmp_path, "hunt", {"a\0b": "x", "c": "whoami"}, rule_yaml("s: [whoami]\ncondition: s"))
     assert [json.loads(line)["rule"]["title"] for line in lines] == ["test", "good"]
+
+
+# --- many of them (DuckDB rejects expressions with more than 1000 levels) --------------------
+
+
+@pytest.mark.parametrize("n", [1, 100, 101, 10001])
+def test_sum_of(n: int) -> None:
+    assert duckdb.sql(f"SELECT {sum_of([SQL('1')] * n).text()}").fetchall() == [(n,)]
+
+
+def test_a_quantifier_over_many_identifiers(all_types: Dataset) -> None:
+    selections = "".join(f"s{i}: {{int: {i}}}\n" for i in range(1100)) + "sx: {c: whoami}\n"
+    for condition, matches in (("2 of s*", 1), ("3 of s*", 0)):
+        result = hunt(all_types, load_rules_text(rule_yaml(f"{selections}condition: {condition}")))
+        assert (result.statuses[0].status, result.total_matches) == ("run", matches), condition
+
+
+def test_an_ordered_correlation_of_many_rules(all_types: Dataset) -> None:
+    rules = "".join(f"title: r{i}\nname: r{i}\ndetection: {{s: {{n: 1}}, condition: s}}\n---\n" for i in range(301))
+    rules += f"title: t\ncorrelation: {{type: temporal_ordered, rules: {[f'r{i}' for i in range(301)]}, timespan: 5m}}\n"
+    assert statuses(all_types, rules)["t"] == ("unsupported", "unsupported: correlation:temporal_ordered-length (301 rules, the limit is 300)")
 
 
 # --- everything together ---------------------------------------------------------------------

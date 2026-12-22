@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .compiler import HIT_COLUMN, TIME_RANGE, CompiledRule, Compiler, SourcePart, _and, _as_text, _or, _parenthesized, odd_values, render
+from .compiler import HIT_COLUMN, TIME_RANGE, CompiledRule, Compiler, SourcePart, _and, _as_text, _or, _parenthesized, odd_values, render, sum_of
 from .correlation import METRIC_TYPES, OPERATORS, CorrelationRule, CountCondition, ResolvedCorrelation, count_range
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import ColumnPath
@@ -190,6 +190,8 @@ def _condition(rule: CorrelationRule) -> CountCondition:
     condition = rule.condition or CountCondition((("gte", everything),))  # only temporal types can omit it
     if rule.type == "temporal_ordered" and [n for n in range(1, everything + 1) if condition.holds(n)] != [everything]:
         raise UnsupportedFeature("correlation:temporal_ordered-condition", f"'{condition}', the order is only checked for all rules (gte: {everything})")
+    if rule.type == "temporal_ordered" and everything > 300:  # one subquery for each, and DuckDB allows 1000 levels
+        raise UnsupportedFeature("correlation:temporal_ordered-length", f"{everything} rules, the limit is 300")
     return condition
 
 
@@ -460,12 +462,13 @@ class _Query:
     def add_windows(self, level: _Level) -> None:
         rule, source = level.rule, self.name("hits", level)
         first = "min(t) OVER w"
+        count: str | SQL
         if rule.type == "event_count":
             count = f"count({'DISTINCT id' if level.counts_matches else '*'}) OVER w"
         elif rule.type == "value_count":
             count = "count(DISTINCT v) OVER w"
         elif rule.type == "temporal":
-            count = " + ".join(f"CAST(bool_or({r}) OVER w AS INTEGER)" for r in level.flags)
+            count = sum_of([SQL(f"CAST(bool_or({r}) OVER w AS INTEGER)") for r in level.flags])
         else:
             source = self.add_chain(level)
             count = str(len(rule.rules))
@@ -484,7 +487,9 @@ class _Query:
             SQL(
                 "  SELECT *, ",
                 holds,
-                f" AS holds\n  FROM (\n    SELECT *,\n      {count} AS n,\n      {first} AS first_t{later}\n    FROM (SELECT *, to_seconds(",
+                " AS holds\n  FROM (\n    SELECT *,\n      ",
+                count,
+                f" AS n,\n      {first} AS first_t{later}\n    FROM (SELECT *, to_seconds(",
                 Param(rule.timespan_seconds),
                 f") AS span FROM {source})\n    WINDOW w AS {_over(level.keys, 'RANGE BETWEEN span PRECEDING AND CURRENT ROW')}\n  )",
             ),
