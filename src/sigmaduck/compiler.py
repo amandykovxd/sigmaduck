@@ -323,7 +323,7 @@ TIME_RANGE = "BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23:59:59.
 class ColumnUse(Protocol):
     """Collects the columns that a compiled rule refers to."""
 
-    columns: set[ColumnPath]
+    columns: set[ColumnPath]  # that the rule or the mapping names
     missing_columns: set[ColumnPath]  # not in the data
 
 
@@ -727,7 +727,8 @@ class _Ctx:
             if ctype is None:
                 self.out.missing_columns.add(path)
                 continue
-            self.out.columns.add(path)
+            if self.c._keyword_fields is not None:  # otherwise it is just any column with text
+                self.out.columns.add(path)
             col = column_ref(path)
 
             def match(v: _V, col: str = col, ctype: str = ctype) -> _Expr:

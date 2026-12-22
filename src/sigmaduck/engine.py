@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +23,7 @@ from .utc import Utc, in_utc, quotable
 
 PARQUET_EXT = (".parquet", ".parq", ".pq")
 JSON_EXT = (".jsonl", ".ndjson", ".json")
+SAMPLE_SIZE = 20480  # the number of events in each JSON file that DuckDB detects the columns from
 
 
 def detect_format(path: str) -> str:
@@ -41,6 +44,40 @@ def _connect() -> duckdb.DuckDBPyConnection:
     return con
 
 
+def _columns_without_empty_key(con: duckdb.DuckDBPyConnection, paths: Sequence[str]) -> dict[str, str]:
+    """The columns (name to type) of JSON files with events that have an empty key, like
+    ``{"": 1, "EventID": 4688}``. Empty if there is no such event.
+
+    DuckDB 2 reads all events of such a log into one column ``json`` of maps, because a
+    STRUCT cannot have a field without a name. So this lets DuckDB detect the columns once
+    more, in a copy of the events that it looks at, without that key."""
+    files = [file for path in paths for (file,) in con.execute("SELECT file FROM glob(?)", [path]).fetchall()]
+    sample = f"(SELECT json FROM read_json_objects(?, format = 'auto') LIMIT {SAMPLE_SIZE})"
+    keys = {key for file in files for (key,) in con.execute(f"SELECT DISTINCT unnest(json_keys(json)) FROM {sample}", [file]).fetchall()}
+    if "" not in keys:
+        return {}
+    keys.remove("")
+    # When the types are given, DuckDB reads only ISO dates. It also detects others, such as
+    # 12-31-2026, but does not say in which format, so they are made to look like other text.
+    event = "CASE WHEN list_contains(json_keys(json), '') THEN json_merge_patch(json, '{\"\": null}') ELSE json(json) END"
+    event = rf"""regexp_replace(CAST({event} AS VARCHAR), '([:\[,]")(\s*\d{{1,2}}-\d{{1,2}}-\d[^"]*"[,\]}}])', '\1x\2', 'g')"""
+    with tempfile.TemporaryDirectory(prefix="sigmaduck-") as folder:
+        copy = str(Path(folder, "sample.json.gz"))
+        with gzip.open(copy, "wt", compresslevel=1, encoding="utf-8") as out:
+            for file in files:
+                rows = con.execute(f"SELECT {event} FROM {sample}", [file])
+                while batch := rows.fetchmany(1000):  # an event can have several MB
+                    out.writelines(f"{text}\n" for (text,) in batch)
+        source = f"read_json({literal(copy)}, format = 'newline_delimited', sample_size = -1, hive_partitioning = false)"
+        found = con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
+    if len(found) != len(keys):
+        return {}  # maps for another reason: too many different keys
+    # Not in the result: names that SQL cannot refer to, and keys that differ only in case from
+    # one before them. DuckDB calls such a column ``user_1``, but reads the key of the name given.
+    # A key that is null in all these events can have any value later.
+    return {name: "JSON" if ctype == '"NULL"' else ctype for name, ctype, *_ in found if name in keys and quotable(name)}
+
+
 class Dataset:
     """A DuckDB view (default name ``events``) over one or more files / globs."""
 
@@ -57,12 +94,21 @@ class Dataset:
         plist = "[" + ", ".join(literal(p) for p in paths) + "]"
         src = f"read_parquet({plist}, union_by_name = true)" if self.format == "parquet" else f"read_json({plist}, format = 'auto', union_by_name = true)"
         try:
-            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS SELECT * FROM {src}")
-            desc = self.con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
-        except duckdb.Error as e:
+            columns = self._open(src)
+            if self.format == "json" and columns[0][0] == "json" and columns[0][1].startswith("MAP("):
+                known = _columns_without_empty_key(self.con, paths)
+                if known:
+                    types = ", ".join(f"{literal(name)}: {literal(ctype)}" for name, ctype in known.items())
+                    columns = self._open(f"read_json({plist}, format = 'auto', records = true, columns = {{{types}}})")
+        except (duckdb.Error, OSError) as e:
             raise SigmaDuckError(f"cannot read data {list(paths)}: {e}") from e
-        self._top: dict[str, tuple[str, str]] = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
+        self._top: dict[str, tuple[str, str]] = {name.lower(): (name, ctype) for name, ctype in columns}
         self._cache: dict[ColumnPath, str | None] = {}
+
+    def _open(self, source: str) -> list[tuple[str, str]]:
+        """Point the view at ``source`` and return its columns."""
+        self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(self.view)} AS SELECT * FROM {source}")
+        return [(str(r[0]), str(r[1])) for r in self.con.execute(f"DESCRIBE {quote_ident(self.view)}").fetchall()]
 
     @classmethod
     def from_relation(cls, con: duckdb.DuckDBPyConnection, view: str) -> Dataset:
@@ -99,6 +145,12 @@ class Dataset:
 
     def string_columns(self) -> list[ColumnPath]:
         return [(name,) for name, typ in self._top.values() if typ.upper() == "VARCHAR" and quotable(name)]
+
+    def is_empty(self) -> bool:
+        try:
+            return self.con.execute(f"SELECT 1 FROM {quote_ident(self.view)} LIMIT 1").fetchone() is None
+        except duckdb.Error:  # an event that cannot be read
+            return False
 
     def count(self) -> int:
         row = self.con.execute(f"SELECT count(*) FROM {quote_ident(self.view)}").fetchone()
@@ -173,6 +225,9 @@ def reference_rules(rules: Iterable[Rule], failures: Iterable[RuleLoadFailure] =
     return RuleSet(rules, {name: f.error for f in failures for name in f.names})
 
 
+NO_COLUMNS = "cannot match: referenced columns absent from data"
+
+
 @dataclass
 class RuleStatus:
     rule: Rule
@@ -180,6 +235,7 @@ class RuleStatus:
     reason: str = ""
     matches: int = 0
     missing_columns: list[str] = field(default_factory=list)
+    found_columns: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -238,6 +294,14 @@ class HuntResult:
     def by_status(self, status: str) -> list[RuleStatus]:
         return [s for s in self.statuses if s.status == status]
 
+    @property
+    def no_columns_found(self) -> bool:
+        """Whether rules were skipped because the data lacks their columns, and no other rule
+        found a column that it names. Such a rule can still run: keywords are searched in any
+        text, and ``not selection`` is true for every event if the selection has no column."""
+        found = any(s.found_columns for s in self.statuses if s.status not in ("skipped", "base"))
+        return not found and any(s.reason == NO_COLUMNS for s in self.statuses)
+
 
 def regex_errors(con: duckdb.DuckDBPyConnection, compiled: Sequence[CompiledRule | CompiledCorrelation]) -> list[str | None]:
     """For each rule, a regular expression in its SQL that DuckDB rejects and why, or None.
@@ -294,10 +358,11 @@ def compile_for_dataset(
             statuses.append(RuleStatus(r, "error", str(e)))
             continue
         missing = sorted(".".join(p) for p in c.missing_columns)
+        found = sorted(".".join(p) for p in c.columns if dataset.column_type(p) is not None)
         if c.always_false:
-            statuses.append(RuleStatus(r, "skipped", "cannot match: referenced columns absent from data", missing_columns=missing))
+            statuses.append(RuleStatus(r, "skipped", NO_COLUMNS, missing_columns=missing, found_columns=found))
             continue
-        statuses.append(RuleStatus(r, "run", missing_columns=missing))
+        statuses.append(RuleStatus(r, "run", missing_columns=missing, found_columns=found))
         candidates.append((c, statuses[-1]))
     for (_, st), error in zip(candidates, regex_errors(dataset.con, [c for c, _ in candidates]), strict=True):
         if error is not None:

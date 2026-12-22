@@ -187,6 +187,7 @@ $ sigmaduck hunt -r examples/rules/sec_password_spraying_then_logon.yml -d examp
 
 `--data` accepts globs and can be repeated. `-v` lists rules that were skipped and why
 (log source not in the mapping, unsupported feature, every referenced column missing).
+If no rule found the columns it needs, `hunt` prints a warning with the columns in the data.
 A rule with an error, for example a regular expression that DuckDB rejects, is always
 listed, and all other rules still run.
 
