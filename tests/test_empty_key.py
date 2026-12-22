@@ -17,8 +17,8 @@ from typing import Any
 import duckdb
 import pytest
 
-from sigmaduck import engine
-from sigmaduck.engine import SAMPLE_SIZE, Dataset
+from sigmaduck import json_columns
+from sigmaduck.engine import Dataset
 from sigmaduck.errors import SigmaDuckError
 
 from .conftest import EXAMPLES
@@ -39,7 +39,7 @@ def read(*paths: str) -> tuple[dict[str, str], list[Event]]:
     """The columns with their types, and the events with their values as text."""
     ds = Dataset(paths)
     # DuckDB 2 has a type for keys that are always null. JSON is as good and can hold later values
-    columns = {name: "JSON" if ctype == '"NULL"' else ctype for name, ctype in ds.columns if not re.fullmatch(r"C\d+", name)}
+    columns = {name: ctype.replace('"NULL"', "JSON") for name, ctype in ds.columns if not re.fullmatch(r"C\d+", name)}
     rows = ds.con.execute("SELECT CAST(COLUMNS(*) AS VARCHAR) FROM events").fetchall()
     names = [name for name, _ in ds.columns]
     return columns, [{k: v for k, v in zip(names, row, strict=True) if k in columns} for row in rows]
@@ -177,24 +177,23 @@ def test_random_logs(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("date", ["12-25-2026", "25-12-2026", "26-12-25", "12-25-2026 09:00:00 AM"])
 def test_dates_in_other_formats(tmp_path: Path, date: str) -> None:
-    """DuckDB can only detect them. If it cannot, they stay as they are in the log."""
+    """DuckDB can only detect them. If it cannot, they stay as they are in lists and objects."""
     event = {"at": date, "all": [None, date], "nested": {"at": date}, "12-25-2026": "x"}
     _, [got, _] = read(*lines(tmp_path / "log", event, with_empty_key(A)))
     iso = "2026-12-25 09:00:00" if " " in date else "2026-12-25"
-    assert (got["at"], got["12-25-2026"]) in ((date, "x"), (iso, "x"))
+    assert (got["at"], got["12-25-2026"]) == (iso, "x")
     assert date in got["all"] + got["nested"] or iso in got["all"] + got["nested"]
 
 
-@pytest.mark.parametrize("before", [SAMPLE_SIZE - 1, SAMPLE_SIZE], ids=["last in the sample", "after the sample"])
-def test_in_a_long_log(tmp_path: Path, before: int) -> None:
-    """DuckDB looks at the first 20,480 events. ``late`` is null in all of them."""
+@pytest.mark.parametrize("before", [1, 2, 3])
+def test_after_the_sample(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: int) -> None:
+    """``late`` is null in the events that DuckDB detects the columns from."""
+    monkeypatch.setattr(json_columns, "SAMPLE_SIZE", 2)
     events = [{"EventID": 1, "late": None}] * before + [{"": 1, "EventID": 2}, {"EventID": 3, "late": "x"}]
     columns, rows = read(*lines(tmp_path / "log", *events))
-    assert list(columns) == ["EventID", "late"] and len(rows) == before + 2
-    more = write(tmp_path / "more.jsonl", {"EventID": 4, "User": "bob"})  # DuckDB looks at as many events in each file
+    assert list(columns) == ["EventID", "late"] and [row["late"] for row in rows] == [None] * (before + 1) + ["x"]
+    more = write(tmp_path / "more.jsonl", {"EventID": 4, "User": "bob"})
     assert list(read(str(tmp_path / "log" / "log.jsonl"), more)[0]) == ["EventID", "late", "User"]
-    if before < SAMPLE_SIZE:
-        assert rows[-1]["late"] in ('"x"', "x")  # JSON or text
 
 
 def test_keys_that_differ_only_in_case(tmp_path: Path) -> None:
@@ -217,10 +216,10 @@ def test_a_key_named_json(tmp_path: Path, value: Any) -> None:
     assert read(*lines(tmp_path / "with", {"json": value}, {"json": value, "": 1})) == want
 
 
-MANY = [{f"k{i}": 1} for i in range(300)]
+MANY = {f"k{i}": 1 for i in range(10_001)}
 
 
-@pytest.mark.parametrize("events", [MANY, [{"json": 1}, *MANY], [{}, {}]], ids=["too many keys", "one of them is json", "no other key"])
+@pytest.mark.parametrize("events", [[MANY], [{"json": 1}, MANY], [{}, {}]], ids=["too many keys", "one of them is json", "no other key"])
 def test_logs_that_stay_one_column(tmp_path: Path, events: list[Event]) -> None:
     columns, rows = read(*lines(tmp_path / "log", *events, {"": 1}))
     assert list(columns) in (["json"], []) and len(rows) == len(events) + 1  # DuckDB 1 has only a column C0 for the second one
@@ -233,11 +232,11 @@ def test_a_line_with_null(tmp_path: Path) -> None:
     assert list(columns) == list(A) and [row["EventID"] for row in rows] == ["1", None, "1"]
 
 
-def test_other_logs_are_not_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_other_logs_are_not_copied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(*args: Any) -> None:
         raise AssertionError("not needed")
 
-    monkeypatch.setattr(engine, "_columns_without_empty_key", fail)
+    monkeypatch.setattr(json_columns.JsonLog, "_copy_without_empty_key", fail)
     for i, event in enumerate([A, {**A, "Extra": {"": 1}}, {"json": "x"}, {"json": {"a": 1}}, {**A, "json": {}}]):
         assert "json" in event or list(read(write(tmp_path / f"{i}.jsonl", A, event))[0])[:3] == list(A)
         assert read(write(tmp_path / f"{i}.jsonl", event))[1]

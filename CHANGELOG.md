@@ -40,6 +40,9 @@ All notable changes to this project are documented here. The format follows
   without running them.
 - `hunt` prints a warning if no rule found the columns it needs, with the columns in the
   data ([#32](https://github.com/amandykovxd/sigmaduck/pull/32)).
+- `--sample-size N` for `hunt` and `compile` takes the columns of JSON logs from the first N
+  events of each file. That is faster on large logs, but misses fields that appear later.
+  `hunt` prints a warning if rules need other columns.
 
 ### Changed
 - `coverage` reports `near` aggregations as `aggregation:near`; other aggregations are
@@ -86,3 +89,12 @@ All notable changes to this project are documented here. The format follows
   events of a JSON log into one column `json`. `hunt` then skipped the rules and found
   nothing ([#31](https://github.com/amandykovxd/sigmaduck/issues/31)). Now such a log has
   its usual columns. Fixed in [#32](https://github.com/amandykovxd/sigmaduck/pull/32).
+- A field that first appears after 20,480 events of a JSON log was not found, and `hunt`
+  skipped the rules that need it without a word
+  ([#33](https://github.com/amandykovxd/sigmaduck/issues/33)). With DuckDB 2, a field that is
+  null in all these events stayed null, and a value of another type than before, such as text
+  in place of an empty list, ended `hunt` with an exception. DuckDB 1.2 and 1.3 did not even
+  look at all files of a log. Now the columns come from all events, which takes about 2.4 s
+  per GB before the first rule runs.
+- `hunt` found nothing in a JSON log with hundreds of different fields, because DuckDB read it
+  into one column `json`. Now it has its usual columns.
