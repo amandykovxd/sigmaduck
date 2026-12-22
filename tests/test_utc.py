@@ -10,6 +10,9 @@ from typing import Any
 import duckdb
 import pytest
 
+from sigmaduck import Compiler, load_rule_text
+from sigmaduck.engine import Dataset
+from sigmaduck.mapping import parse_mapping
 from sigmaduck.utc import in_utc
 
 ZONES = ["UTC", "Asia/Almaty", "America/New_York"]
@@ -78,3 +81,28 @@ def test_other_types_stay_the_same(ctype: str) -> None:
 def test_types_that_are_not_converted(ctype: str) -> None:
     """The query then returns the value as DuckDB does. That must not be an error."""
     assert in_utc("x", ctype).sql == "x"
+
+
+@pytest.mark.parametrize("zone", ZONES)
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "ts: '2026-12-01 09:00:00.25'",
+        "ts|contains: ['2026-12-01 09:', 'x']",
+        "ts|re: '^2026-12-01 09:00'",
+        "ts|hour: 9",
+        "ts|day: 1",
+        "late|day: 2",
+        "at|hour: 9",
+        "ts|fieldref: naive",
+        "log|contains: '2026-12-01 09:'",
+    ],
+)
+def test_rules_see_them_in_utc(condition: str, zone: str) -> None:
+    con = session(zone)
+    con.execute(f"""CREATE TABLE events AS SELECT 1 AS a, {NINE} AS ts, TIMESTAMP '2026-12-01 09:00:00.25' AS naive,
+        TIMESTAMPTZ '2026-12-02 03:00:00+00' AS late, {{'at': {NINE}}} AS log""")
+    rule = f"title: Rule\ndetection:\n  s: {{{condition}}}\n  condition: s\n"
+    mapping = parse_mapping({"name": "nested", "fields": {"at": ["log", "at"]}})
+    q = Compiler(mapping, schema=Dataset.from_relation(con, "events")).compile(load_rule_text(rule)).query("events")
+    assert con.execute(f"SELECT count(*) FROM ({q.text()})", q.params()).fetchall() == [(1,)]

@@ -29,6 +29,7 @@ from .errors import MappingError, RuleParseError, SigmaDuckError, UnsupportedFea
 from .mapping import IDENTITY, ColumnPath, FieldMapping, SourceMapping
 from .rule import AllOf, AnyOf, DetectionItem, Scalar, SearchNode, SigmaRule, parse_timeframe
 from .sql import FALSE, SQL, TRUE, Param, ParamValue, column_ref, quote_ident
+from .utc import in_utc
 from .values import SigmaString, Wildcard, b64, b64_offsets, encode_text
 
 # ---------------------------------------------------------------------------------
@@ -73,13 +74,15 @@ def _as_text(col: str, ctype: str) -> str:
     JSON-typed columns (DuckDB's read_json picks JSON when a key has mixed types
     across records) are unwrapped with json_extract_string so the JSON string
     ``"abc"`` compares as ``abc``, not with its quotes.
+
+    Times with a time zone are in UTC, or the text would depend on the machine.
     """
     t = ctype.upper()
     if t == "VARCHAR":
         return col
     if t == "JSON":
         return f"json_extract_string({col}, '$')"
-    return f"CAST({col} AS VARCHAR)"
+    return f"CAST({in_utc(col, ctype).sql} AS VARCHAR)"
 
 
 def _is_numeric_type(t: str | None) -> bool:
@@ -800,7 +803,7 @@ class _Ctx:
         for part in _TIME_PARTS:
             if part in mods:
                 num = self._number(v, part)
-                ts = col if ctype.upper().startswith(("TIMESTAMP", "DATE")) else f"TRY_CAST({as_text} AS TIMESTAMP)"
+                ts = in_utc(col, ctype).sql if ctype.upper().startswith(("TIMESTAMP", "DATE")) else f"TRY_CAST({as_text} AS TIMESTAMP)"
                 return _Leaf(SQL(f"date_part('{part}', {ts}) = ", Param(num)))
         if "fieldref" in mods:
             return self._fieldref(as_text, v, mods)
