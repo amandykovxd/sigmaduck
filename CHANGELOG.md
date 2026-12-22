@@ -58,4 +58,5 @@ All notable changes to this project are documented here. The format follows
   with an exception. Now it is an error of that rule.
 - A regular expression that DuckDB rejects (its engine RE2 has no lookaround and no
   backreferences) ended `hunt` with an exception, and the other rules did not run. Now it
-  is an error of that rule, or of the correlation that refers to it (#22).
+  is an error of that rule, or of the correlation that refers to it (#22). `compile`
+  reports it as well, instead of printing SQL that cannot run.

@@ -13,12 +13,14 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, TextIO
 
+import duckdb
+
 from . import __version__
 from .compiler import CompiledRule, Compiler
 from .correlation import CorrelationRule, Rule
 from .correlation_sql import CompiledCorrelation, compile_correlation
 from .coverage import run_coverage
-from .engine import AggregateMatch, CorrelationMatch, Dataset, Match, hunt, load_rules, reference_rules
+from .engine import AggregateMatch, CorrelationMatch, Dataset, Match, hunt, load_rules, reference_rules, regex_errors
 from .errors import SigmaDuckError
 from .mapping import IDENTITY, FieldMapping, builtin_mappings, load_mapping
 
@@ -50,6 +52,7 @@ def _title(rule: Rule) -> str:
 def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
     mapping = _mapping(ns.mapping, ns.timestamp)
     schema = Dataset(ns.data) if ns.data else None
+    con = schema.con if schema is not None else duckdb.connect()
     compiler = Compiler(mapping, schema=schema, keyword_fields=[(k,) for k in ns.keyword_field] if ns.keyword_field else None)
     rules: list[Rule] = []
     errors: list[str] = []
@@ -72,6 +75,8 @@ def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
         compiled: CompiledRule | CompiledCorrelation
         try:
             compiled = compile_correlation(compiler, references.resolve(rule)) if isinstance(rule, CorrelationRule) else compiler.compile(rule)
+            if error := regex_errors(con, [compiled])[0]:
+                raise SigmaDuckError(error)
         except SigmaDuckError as e:
             errors.append(f"{rule.location}: {e}")
             continue

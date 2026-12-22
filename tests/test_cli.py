@@ -146,6 +146,14 @@ def lookahead(tmp_path: Path) -> str:
     return str(p)
 
 
+def test_compile_reports_a_regex_that_duckdb_rejects(lookahead: str, capsys: pytest.CaptureFixture[str]) -> None:
+    good = str(RULES / "proc_lsass_dump_comsvcs.yml")
+    for data in ([], ["-d", str(DATA)]):
+        _, sql = run("compile", good, *data)
+        assert run("compile", lookahead, good, *data) == (1, sql)
+        assert capsys.readouterr().err.startswith(f"{lookahead}: DuckDB rejects the regular expression 'cmd(?!x)': ")
+
+
 @pytest.mark.parametrize("mode", ["batch", "per-rule"])
 def test_hunt_lists_rules_with_errors(lookahead: str, mode: str, capsys: pytest.CaptureFixture[str]) -> None:
     args = ("-r", str(RULES), "-d", str(DATA), "-m", "windows", "--mode", mode)
