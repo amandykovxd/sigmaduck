@@ -122,18 +122,8 @@ def _validate(con: duckdb.DuckDBPyConnection, compiled_sql: str, params: Sequenc
     con.execute(compiled_sql, list(params)).fetchall()
 
 
-def _first_rejected_regex(con: duckdb.DuckDBPyConnection, patterns: Iterable[str]) -> str | None:
-    """DuckDB uses RE2 (no lookaround, no backreferences); report the first pattern it rejects."""
-    for p in patterns:
-        try:
-            con.execute("SELECT regexp_matches('', ?)", [p]).fetchall()
-        except duckdb.Error as e:
-            return f"{p!r}: {str(e).splitlines()[0]}"
-    return None
-
-
 def run_coverage(paths: Iterable[str | Path], mapping: FieldMapping = IDENTITY, execute: bool = True) -> CoverageReport:
-    from .engine import iter_rules, load_failure, reference_rules
+    from .engine import iter_rules, load_failure, reference_rules, regex_errors
 
     report = CoverageReport()
     if mapping.timestamp is None:
@@ -159,7 +149,7 @@ def run_coverage(paths: Iterable[str | Path], mapping: FieldMapping = IDENTITY, 
             report.outcomes.append(RuleOutcome(path, "invalid", type(e).__name__, str(e), correlation))
             continue
         if execute:
-            bad_re = _first_rejected_regex(con, compiled.regexes)
+            [bad_re] = regex_errors(con, [compiled])
             if bad_re is not None:
                 report.outcomes.append(RuleOutcome(path, "sql-error", "duckdb:regex-rejected-by-re2", bad_re, correlation))
                 continue

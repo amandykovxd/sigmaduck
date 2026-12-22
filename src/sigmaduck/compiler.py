@@ -281,12 +281,16 @@ class CompiledAggregation:
 # Internal column names (prefixed so they cannot clash with columns of the data): the
 # rules that matched a row, then those of the aggregation query.
 HIT_COLUMN = "__sigmaduck_rule_hits"
+TIME_COLUMN = "__sigmaduck_time"
 WINDOW_COLUMN = "__sigmaduck_window"
 GROUP_COLUMN = "__sigmaduck_group"
 VALUE_COLUMN = "__sigmaduck_value"
 PART_FLAG = "__sigmaduck_part_{}"
 # Time windows are consecutive intervals of length `timeframe`, counted from the Unix epoch.
 EPOCH = "TIMESTAMP '1970-01-01 00:00:00'"
+# Events with other times are left out: DuckDB cannot calculate with times close to the ends
+# of its own range (290309 BC to 294247), and Python has none outside these years.
+TIME_RANGE = "BETWEEN TIMESTAMP '0001-01-01' AND TIMESTAMP '9999-12-31 23:59:59.999999'"
 
 
 class ColumnUse(Protocol):
@@ -336,7 +340,8 @@ class CompiledRule:
         the engine passes a version pre-filtered by log source.
 
         * Events whose group-by value is NULL (or with a timeframe, whose timestamp is
-          NULL or not parseable) are not counted; a group exists only if events match.
+          NULL, not parseable or outside the years 1 to 9999) are not counted; a group
+          exists only if events match.
         * ``count(field)`` counts distinct non-NULL values; values compare exactly.
         * With a timeframe, windows are fixed: ``[start, start + timeframe)``, with
           starts at multiples of the timeframe since 1970-01-01 00:00 UTC.
@@ -364,7 +369,7 @@ class CompiledRule:
         keys: list[str] = []
         if a.timeframe is not None:
             ts = a.timestamp if a.timestamp is not None else SQL("CAST(NULL AS TIMESTAMP)")
-            cols.append(SQL("time_bucket(to_seconds(", Param(a.timeframe), "), ", ts, f", {EPOCH}) AS {quote_ident(WINDOW_COLUMN)}"))
+            cols.append(SQL(ts, f" AS {quote_ident(TIME_COLUMN)}"))
             keys.append(quote_ident(WINDOW_COLUMN))
         if spec.group_by is not None:
             group = choose(_aggregate_exprs([x.group for x in aggs], numeric=False), "VARCHAR")
@@ -376,8 +381,8 @@ class CompiledRule:
             cols.append(SQL(value, f" AS {quote_ident(VALUE_COLUMN)}"))
 
         # Nesting, innermost first: matching events, part flags (only if a CASE needs
-        # them), the projection above, then the aggregate.
-        depth = 1 + bool(cols) + need_flags
+        # them), the projection above, the window of the event time, then the aggregate.
+        depth = 1 + bool(cols) + need_flags + (a.timeframe is not None)
         pad = "  " * depth
         rel = SQL(pad, rows) if rows is not None else SQL(f"{pad}SELECT *\n{pad}FROM {quote_ident(table)}\n{pad}WHERE ", render(self.expr, indent=depth))
         if need_flags:
@@ -389,6 +394,13 @@ class CompiledRule:
             depth -= 1
             pad = "  " * depth
             rel = SQL(f"{pad}SELECT\n", SQL.join(",\n", (SQL(pad, "  ", c) for c in cols)), f"\n{pad}FROM (\n", rel, f"\n{pad})")
+        if a.timeframe is not None:
+            depth -= 1
+            pad = "  " * depth
+            t = quote_ident(TIME_COLUMN)
+            # CASE makes sure that the window is only calculated for these times
+            window = SQL(f"CASE WHEN {t} {TIME_RANGE} THEN time_bucket(to_seconds(", Param(a.timeframe), f"), {t}, {EPOCH}) END")
+            rel = SQL(f"{pad}SELECT *, ", window, f" AS {quote_ident(WINDOW_COLUMN)}\n{pad}FROM (\n", rel, f"\n{pad})")
 
         v = quote_ident(VALUE_COLUMN)
         agg = "count(*)" if spec.field is None else f"count(DISTINCT {v})" if spec.function == "count" else f"{spec.function}({v})"
@@ -459,7 +471,7 @@ def _timestamp_expr(col: str, ctype: str) -> SQL:
     if t == "TIMESTAMP WITH TIME ZONE":
         return SQL(f"timezone('UTC', {col})")
     if t in ("TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "DATE"):
-        return SQL(f"CAST({col} AS TIMESTAMP)")
+        return SQL(f"TRY_CAST({col} AS TIMESTAMP)")  # NULL if it is out of range
     if t in ("VARCHAR", "JSON"):
         text = _as_text(col, ctype)
         return SQL(

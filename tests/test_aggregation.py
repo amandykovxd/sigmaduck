@@ -283,6 +283,25 @@ def test_date_column(tmp_path: Path) -> None:
     assert agg(tmp_path, rows, det, UTC_TS) == [(T(2026, 12, 1), "x", 2, 2), (T(2026, 12, 2), "x", 1, 1)]
 
 
+@pytest.mark.parametrize("timeframe", ["5m", "7d", "365250d"])
+@pytest.mark.parametrize("ctype", ["TIMESTAMP", "TIMESTAMP_MS", "VARCHAR", "DATE"])
+def test_only_times_in_the_years_1_to_9999_count(ctype: str, timeframe: str) -> None:
+    """DuckDB cannot calculate the window of times close to the ends of its range, and an
+    error would end the hunt. A DATE can even be outside the range of TIMESTAMP."""
+    first, last = "0001-01-01", "9999-12-31"
+    others = ["0001-12-31 (BC)", "10000-01-01", "290309-12-22 (BC)", "294247-01-10", "infinity", "-infinity"]
+    if ctype == "DATE":
+        others += ["5877642-06-25 (BC)", "5881580-07-10"]
+    con = duckdb.connect()
+    con.execute(f"CREATE TABLE events AS SELECT CAST(t AS {ctype}) AS ts, 1 AS id FROM (SELECT unnest(?) AS t)", [[first, last, *others]])
+    found: list[AggregateMatch] = []
+    rule = load_rule_text(rule_yaml(ALL + f"timeframe: {timeframe}\ncondition: s | count() > 0"))
+    hunt(Dataset.from_relation(con, "events"), [rule], UTC_TS, on_aggregate=found.append)
+    assert [m.event_count for m in found] == [1, 1]
+    if timeframe == "5m":
+        assert [m.window_start for m in found] == [T(1, 1, 1), T(9999, 12, 31)]
+
+
 # --- field mapping: several log sources -------------------------------------------------
 
 MULTI = parse_mapping(

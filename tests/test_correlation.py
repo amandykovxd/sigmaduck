@@ -133,6 +133,13 @@ def test_first_and_last_year(tmp_path: Path) -> None:
         assert [m.window_start.year for m in got] == [1, 9999]
 
 
+def test_dates_outside_the_range_of_timestamp_are_left_out(tmp_path: Path) -> None:
+    con = duckdb.connect()
+    con.execute("CREATE TABLE events AS SELECT CAST(t AS DATE) AS ts, 1 AS a FROM (VALUES ('2026-12-01'), ('5877642-06-25 (BC)'), ('5881580-07-10')) AS v(t)")
+    rule = RULES + correlation("type: event_count, rules: [a], timespan: 1d, condition: {gte: 1}")
+    assert [(m.window_start, m.event_count) for m in find(tmp_path, rule, Dataset.from_relation(con, "events"))] == [(dt.datetime(2026, 12, 1), 1)]
+
+
 @pytest.mark.parametrize("session", ["UTC", "Asia/Almaty", "America/New_York"])
 def test_time_zones(tmp_path: Path, session: str) -> None:
     con = duckdb.connect()
@@ -633,6 +640,38 @@ def test_only_correlations_that_are_asked_for_hide_rules(tmp_path: Path) -> None
     top = correlation("type: event_count, rules: [inner], timespan: 1m, condition: {gte: 1}")
     res, matches, found = run_all(tmp_path, RULES + top, library=inner)
     assert [s.status for s in res.statuses] == ["base", "run", "run", "run"] and "Rule a" not in matches and found == ["top"]
+
+
+@pytest.mark.parametrize(
+    ("search", "reason"),
+    [
+        ("a|re: 'x(?=y)'", "DuckDB rejects the regular expression 'x(?=y)': Invalid Input Error: invalid perl operator: (?="),
+        ("a|cidr: nope", "invalid CIDR 'nope': 'nope' does not appear to be an IPv4 or IPv6 network"),
+    ],
+)
+def test_an_error_in_a_base_rule_is_one_of_the_correlation(tmp_path: Path, search: str, reason: str) -> None:
+    """Only of that correlation: the others run, also those of another rule it refers to."""
+    bad = f"title: Bad\nname: bad\ndetection:\n  s: {{{search}}}\n  condition: s\n---\n"
+    broken = correlation("type: event_count, rules: [a, bad], timespan: 1m, condition: {gte: 1}", "broken")
+    res, matches, found = run_all(tmp_path, bad + RULES + broken + correlation(TWO_A))
+    assert [(s.rule.title, s.status) for s in res.statuses] == [
+        ("Bad", "base"),
+        ("Rule a", "base"),
+        ("Rule b", "run"),
+        ("Rule c", "run"),
+        ("broken", "error"),
+        ("top", "run"),
+    ]
+    assert res.statuses[4].reason == f"in the rule 'bad' it refers to: {reason}"
+    assert matches == ["Rule b", "Rule b"] and found == ["top"]
+    # the same for a rule in the library
+    res, matches, found = run_all(tmp_path, (broken + correlation(TWO_A)).removeprefix("---\n"), library=bad + RULES)
+    assert [(s.rule.title, s.status) for s in res.statuses] == [("broken", "error"), ("top", "run")] and found == ["top"]
+    # generate: true asks for the rule itself, which is then an error too
+    generate = broken.replace("name: broken\n", "name: broken\ngenerate: true\n")
+    res, matches, found = run_all(tmp_path, bad + RULES + generate + correlation(TWO_A))
+    assert [(s.rule.title, s.reason) for s in res.by_status("error")] == [("Bad", reason), ("broken", f"in the rule 'bad' it refers to: {reason}")]
+    assert matches.count("Rule a") == 2 and found == ["top"]
 
 
 def test_a_rule_that_could_not_be_loaded(tmp_path: Path) -> None:

@@ -38,6 +38,12 @@ def test_outcomes_per_rule() -> None:
     assert report.correlation_rules == (7, 2)
 
 
+def test_rejected_regex_detail() -> None:
+    details = {o.path.rpartition("/")[2]: o.detail for o in run_coverage([FIX]).outcomes if o.outcome == "sql-error"}
+    reason = "DuckDB rejects the regular expression 'foo(?=bar)': Invalid Input Error: invalid perl operator: (?="
+    assert details == {"re2_rejects.yml": reason, "correlation.yml (document 6)": f"in the rule 're2_rejects' it refers to: {reason}"}
+
+
 def test_no_execute_skips_duckdb_validation() -> None:
     report = run_coverage([FIX / "re2_rejects.yml"], execute=False)
     assert [o.outcome for o in report.outcomes] == ["ok"]

@@ -54,7 +54,7 @@ def test_compile_aggregation_rule(tmp_path: Path) -> None:
     rc, out = run("compile", "-m", "windows", "-d", str(DATA), str(rule))
     assert rc == 0
     assert "-- aggregation: count(TargetUserName) by IpAddress > 3, in fixed 5m windows from 1970-01-01 00:00 UTC; one row per group" in out
-    assert "GROUP BY" in out and 'time_bucket(to_seconds(300), "TimeCreated"' in out
+    assert "GROUP BY" in out and '"TimeCreated" AS "__sigmaduck_time"' in out and 'time_bucket(to_seconds(300), "__sigmaduck_time"' in out
     assert "HAVING count(DISTINCT" in out and out.rstrip().endswith(";")
     rc, out = run("compile", "--params", "-m", "windows", "--timestamp", "EventTime", str(rule))
     assert rc == 0
@@ -135,6 +135,35 @@ def test_hunt_verbose_lists_skipped(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert rc == 0
     assert "skipped" in err and "no mapping for log source product=linux" in err
     assert "load-fail" in err
+
+
+@pytest.fixture
+def lookahead(tmp_path: Path) -> str:
+    """A rule with a regular expression that DuckDB rejects."""
+    p = tmp_path / "lookahead.yml"
+    logsource = "logsource: {category: process_creation, product: windows}"
+    p.write_text(f"title: Lookahead\n{logsource}\ndetection:\n  s: {{CommandLine|re: 'cmd(?!x)'}}\n  condition: s\n", encoding="utf-8")
+    return str(p)
+
+
+def test_compile_reports_a_regex_that_duckdb_rejects(lookahead: str, capsys: pytest.CaptureFixture[str]) -> None:
+    good = str(RULES / "proc_lsass_dump_comsvcs.yml")
+    for data in ([], ["-d", str(DATA)]):
+        _, sql = run("compile", good, *data)
+        assert run("compile", lookahead, good, *data) == (1, sql)
+        assert capsys.readouterr().err.startswith(f"{lookahead}: DuckDB rejects the regular expression 'cmd(?!x)': ")
+
+
+@pytest.mark.parametrize("mode", ["batch", "per-rule"])
+def test_hunt_lists_rules_with_errors(lookahead: str, mode: str, capsys: pytest.CaptureFixture[str]) -> None:
+    args = ("-r", str(RULES), "-d", str(DATA), "-m", "windows", "--mode", mode)
+    expected = run("hunt", *args)
+    capsys.readouterr()
+    for verbose in ([], ["-v"]):
+        assert run("hunt", "-r", lookahead, *args, *verbose) == expected
+        err = capsys.readouterr().err
+        assert "8 rules run in" in err and "errors 1," in err
+        assert err.count(f"\n  error       {lookahead}: DuckDB rejects the regular expression 'cmd(?!x)': ") == 1
 
 
 FAILED = """\
