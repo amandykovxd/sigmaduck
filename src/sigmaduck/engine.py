@@ -12,7 +12,7 @@ import duckdb
 
 from .compiler import HIT_COLUMN, CompiledRule, Compiler, LogSourceNotMapped
 from .correlation import CorrelationRule, Rule, RuleSet, parse_document
-from .correlation_sql import CompiledCorrelation, compile_correlation
+from .correlation_sql import CompiledCorrelation, compile_correlation, in_base_rule
 from .errors import SigmaDuckError, UnsupportedFeature
 from .mapping import IDENTITY, ColumnPath, FieldMapping
 from .rule import SigmaRule, document_location, load_documents
@@ -238,6 +238,38 @@ class HuntResult:
         return [s for s in self.statuses if s.status == status]
 
 
+def regex_errors(con: duckdb.DuckDBPyConnection, compiled: Sequence[CompiledRule | CompiledCorrelation]) -> list[str | None]:
+    """For each rule, a regular expression in its SQL that DuckDB rejects and why, or None.
+
+    DuckDB uses RE2, which has no lookaround and no backreferences. A rejected pattern is an
+    error of the whole query, so one such rule would end a hunt."""
+    patterns = list(dict.fromkeys(p for c in compiled for p in c.regexes))
+    rejected: dict[str, str] = {}
+    if patterns:
+        con = con.cursor()  # an error would abort an open transaction of the caller
+        try:  # one query for all is several times as fast as one for each
+            con.execute("SELECT count(*) FROM (SELECT unnest(?) AS p) WHERE regexp_matches('', p)", [patterns]).fetchall()
+        except duckdb.Error:
+            for p in patterns:
+                try:
+                    con.execute("SELECT regexp_matches('', ?)", [p]).fetchall()
+                except duckdb.Error as e:
+                    rejected[p] = str(e).splitlines()[0]
+    return [_regex_error(c, rejected) for c in compiled]
+
+
+def _regex_error(c: CompiledRule | CompiledCorrelation, rejected: dict[str, str]) -> str | None:
+    if rejected.keys().isdisjoint(c.regexes):
+        return None
+    used = c.query().params()  # a part that cannot match, because a column is missing, is not in the SQL
+    for rule in c.base if isinstance(c, CompiledCorrelation) else [c]:
+        for p in rule.regexes:
+            if p in rejected and p in used:
+                where = f"{in_base_rule(rule.rule)}: " if rule is not c else ""
+                return f"{where}DuckDB rejects the regular expression {p!r}: {rejected[p]}"
+    return None
+
+
 def compile_for_dataset(
     rules: Sequence[Rule], dataset: Dataset, mapping: FieldMapping = IDENTITY, references: RuleSet | None = None
 ) -> tuple[list[CompiledRule | CompiledCorrelation], list[RuleStatus]]:
@@ -245,7 +277,7 @@ def compile_for_dataset(
     Correlations can refer to the rules in ``references``, by default ``rules``."""
     compiler = Compiler(mapping, schema=dataset)
     references = references or RuleSet(rules)
-    runnable: list[CompiledRule | CompiledCorrelation] = []
+    candidates: list[tuple[CompiledRule | CompiledCorrelation, RuleStatus]] = []
     statuses: list[RuleStatus] = []
     for r in rules:
         c: CompiledRule | CompiledCorrelation
@@ -264,9 +296,12 @@ def compile_for_dataset(
         if c.always_false:
             statuses.append(RuleStatus(r, "skipped", "cannot match: referenced columns absent from data", missing_columns=missing))
             continue
-        runnable.append(c)
         statuses.append(RuleStatus(r, "run", missing_columns=missing))
-    return runnable, statuses
+        candidates.append((c, statuses[-1]))
+    for (_, st), error in zip(candidates, regex_errors(dataset.con, [c for c, _ in candidates]), strict=True):
+        if error is not None:
+            st.status, st.reason = "error", error
+    return [c for c, st in candidates if st.status == "run"], statuses
 
 
 def batch_query(compiled: Sequence[CompiledRule], view: str) -> SQL:
@@ -397,7 +432,7 @@ def hunt(
     status_of = {id(s.rule): s for s in statuses}
     for r in references.building_blocks(rules):
         st = status_of.get(id(r))
-        if st is not None and st.status == "run":
+        if st is not None and st.status in ("run", "error"):  # its error is one of the correlation
             st.status, st.reason = "base", "only used by correlation rules"
     runnable = [c for c in runnable if status_of[id(c.rule)].status == "run"]
     compiled = [c for c in runnable if isinstance(c, CompiledRule) and c.aggregation is None]

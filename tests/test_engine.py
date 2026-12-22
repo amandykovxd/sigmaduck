@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from sigmaduck import SigmaDuckError, load_mapping, load_rule_text
-from sigmaduck.engine import Dataset, Match, detect_format, hunt, load_rules
+from sigmaduck.engine import Dataset, Match, compile_for_dataset, detect_format, hunt, load_rules
 
 from .conftest import rule_yaml
 
@@ -146,7 +146,7 @@ def test_prefilter_matches_equal_unfiltered_and_per_rule(tmp_path: Path) -> None
 
 
 def test_prefilter_query_with_mixed_sources_in_one_chunk(tmp_path: Path) -> None:
-    from sigmaduck.engine import HIT_COLUMN, compile_for_dataset, prefilter_query, source_groups
+    from sigmaduck.engine import HIT_COLUMN, prefilter_query, source_groups
     from sigmaduck.mapping import parse_mapping
 
     p = tmp_path / "e.jsonl"
@@ -178,6 +178,40 @@ def test_hunt_statuses_for_bad_rules(tmp_path: Path) -> None:
     res = hunt(ds, rules)
     assert [s.status for s in res.statuses] == ["unsupported", "error", "run"]
     assert res.total_matches == 1
+
+
+@pytest.mark.parametrize(("mode", "prefilter"), [("batch", True), ("batch", False), ("per-rule", True)])
+def test_a_regex_that_duckdb_rejects_is_an_error_of_that_rule(dataset: Dataset, mode: str, prefilter: bool) -> None:
+    """RE2 has no lookahead and no backreferences. All other rules run as if the rules
+    with such patterns were not there."""
+    rejected = {
+        "lookahead": ("s:\n  CommandLine|re: 'cmd(?!\\.exe)'\ncondition: s", r"'cmd(?!\\.exe)': Invalid Input Error: invalid perl operator: (?!"),
+        "backreference": ("s:\n  Image|re|i: '(w)\\1'\ncondition: s | count() > 0", r"'(?i)(w)\\1': Invalid Input Error: invalid escape sequence: \1"),
+    }
+    first, *others = _rules()
+    rules = [first, *(load_rule_text(rule_yaml(d).replace("title: test", f"title: {name}")) for name, (d, _) in rejected.items()), *others]
+    got: dict[str, list[int]] = {}
+    res = hunt(dataset, rules, mode=mode, prefilter=prefilter, on_match=lambda m: got.setdefault(m.rule.title, []).append(m.event["id"]))
+    assert {k: sorted(v) for k, v in got.items()} == EXPECTED
+    assert {s.rule.title: s.reason for s in res.by_status("error")} == {k: f"DuckDB rejects the regular expression {v}" for k, (_, v) in rejected.items()}
+    assert {c.rule.title for c in compile_for_dataset(rules, dataset)[0]} == set(EXPECTED)
+
+
+def test_a_rejected_regex_in_a_part_that_cannot_match(dataset: Dataset) -> None:
+    """The data has no column Nope, so the pattern is not in the SQL and the rule can run."""
+    rule = load_rule_text(rule_yaml("a:\n  CommandLine|re: 'cmd(?!x)'\n  Nope: x\nb:\n  CommandLine|contains: whoami\ncondition: a or b"))
+    res = hunt(dataset, [rule])
+    assert [(s.status, s.matches, s.missing_columns) for s in res.statuses] == [("run", 1, ["Nope"])]
+
+
+def test_a_rejected_regex_does_not_abort_the_transaction_of_the_caller() -> None:
+    con = duckdb.connect()
+    con.execute("CREATE TABLE t (a VARCHAR)")
+    con.execute("BEGIN")
+    con.execute("INSERT INTO t VALUES ('xy')")
+    rules = [load_rule_text(rule_yaml(f"s:\n  a|{s}\ncondition: s")) for s in ("re: 'x(?=y)'", "contains: x")]
+    res = hunt(Dataset.from_relation(con, "t"), rules)
+    assert [(s.status, s.matches) for s in res.statuses] == [("error", 0), ("run", 1)]
 
 
 def test_load_rules_reports_failures(tmp_path: Path) -> None:

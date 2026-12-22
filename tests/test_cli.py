@@ -137,6 +137,27 @@ def test_hunt_verbose_lists_skipped(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert "load-fail" in err
 
 
+@pytest.fixture
+def lookahead(tmp_path: Path) -> str:
+    """A rule with a regular expression that DuckDB rejects."""
+    p = tmp_path / "lookahead.yml"
+    logsource = "logsource: {category: process_creation, product: windows}"
+    p.write_text(f"title: Lookahead\n{logsource}\ndetection:\n  s: {{CommandLine|re: 'cmd(?!x)'}}\n  condition: s\n", encoding="utf-8")
+    return str(p)
+
+
+@pytest.mark.parametrize("mode", ["batch", "per-rule"])
+def test_hunt_lists_rules_with_errors(lookahead: str, mode: str, capsys: pytest.CaptureFixture[str]) -> None:
+    args = ("-r", str(RULES), "-d", str(DATA), "-m", "windows", "--mode", mode)
+    expected = run("hunt", *args)
+    capsys.readouterr()
+    for verbose in ([], ["-v"]):
+        assert run("hunt", "-r", lookahead, *args, *verbose) == expected
+        err = capsys.readouterr().err
+        assert "8 rules run in" in err and "errors 1," in err
+        assert err.count(f"\n  error       {lookahead}: DuckDB rejects the regular expression 'cmd(?!x)': ") == 1
+
+
 FAILED = """\
 title: Failed Logon
 id: 11111111-1111-4111-8111-111111111111

@@ -45,6 +45,8 @@ All notable changes to this project are documented here. The format follows
 - `coverage` counts rules instead of files, and correlation rules separately.
 - Rules that a correlation refers to are not reported on their own, unless it says
   `generate: true`. The summary of `hunt` counts them.
+- `hunt` lists rules with errors on stderr, with the file and the reason. Before, that
+  needed `-v`.
 
 ### Fixed
 - NUL characters in the human-readable (inlined) SQL.
@@ -54,3 +56,6 @@ All notable changes to this project are documented here. The format follows
   title with a line break could add SQL to the output.
 - An impossible date in a rule file, or a `timeframe` too long for DuckDB, ended `hunt`
   with an exception. Now it is an error of that rule.
+- A regular expression that DuckDB rejects (its engine RE2 has no lookaround and no
+  backreferences) ended `hunt` with an exception, and the other rules did not run. Now it
+  is an error of that rule, or of the correlation that refers to it (#22).

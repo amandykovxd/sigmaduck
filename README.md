@@ -180,6 +180,8 @@ $ sigmaduck hunt -r examples/rules/sec_password_spraying_then_logon.yml -d examp
 
 `--data` accepts globs and can be repeated. `-v` lists rules that were skipped and why
 (log source not in the mapping, unsupported feature, every referenced column missing).
+A rule with an error, for example a regular expression that DuckDB rejects, is always
+listed, and all other rules still run.
 
 ### `coverage`: what compiles, what doesn't, and why
 
@@ -356,7 +358,7 @@ favour wider batches; `--batch-size` lets you try.
 | `\|contains` `\|startswith` `\|endswith` | wildcards added | |
 | list of values | `OR`; with `\|all`, `AND` | 2+ ORed string matches on one column become `regexp_matches(col, '(?is)(?:a$\|b$)')` |
 | `\|cased` | `LIKE` / `=` | |
-| `\|re` (`\|i` `\|m` `\|s`) | `regexp_matches` (RE2, unanchored) | case-sensitive by default; RE2 has no lookaround/backreferences, `coverage` reports such rules |
+| `\|re` (`\|i` `\|m` `\|s`) | `regexp_matches` (RE2, unanchored) | case-sensitive by default; RE2 has no lookaround/backreferences, a rule that uses them is an error |
 | `null` / `''` | `IS NULL` / `= ''` | |
 | `\|exists: true/false` | `IS NOT NULL` / `IS NULL` | a column absent from the data counts as not existing |
 | numbers | `=` if the column is numeric, else text comparison | |

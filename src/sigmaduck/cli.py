@@ -185,10 +185,10 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
         f"errors {len(res.by_status('error'))}, unparseable files {len(res.load_failures)}",
         file=err,
     )
+    for s in res.statuses:
+        if s.status == "error" or (ns.verbose and s.status != "run"):
+            print(f"  {s.status:11s} {s.rule.location}: {s.reason}", file=err)
     if ns.verbose:
-        for s in res.statuses:
-            if s.status != "run":
-                print(f"  {s.status:11s} {s.rule.location}: {s.reason}", file=err)
         for f in res.load_failures:
             print(f"  load-fail   {f.path}: {f.error}", file=err)
     return 0

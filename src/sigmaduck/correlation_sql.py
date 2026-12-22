@@ -155,8 +155,13 @@ def compile_correlation(compiler: Compiler, tree: ResolvedCorrelation) -> Compil
     return out
 
 
+def in_base_rule(rule: SigmaRule) -> str:
+    """How the problems of a correlation start that are those of a rule it refers to."""
+    return f"in the rule {rule.name or rule.display_id!r} it refers to"
+
+
 def _compile_base(compiler: Compiler, rule: SigmaRule) -> CompiledRule:
-    where = f"in the rule {rule.name or rule.display_id!r} it refers to"
+    where = in_base_rule(rule)
     try:
         compiled = compiler.compile(rule)
     except UnsupportedFeature as e:
