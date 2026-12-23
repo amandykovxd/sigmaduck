@@ -292,7 +292,7 @@ def test_same_key_twice(tmp_path: Path, hunted: Hunt, sample_size: int | None) -
 
 
 def test_same_key_twice_without_another_key(tmp_path: Path) -> None:
-    """DuckDB 1.1.0 and 1.1.1 can crash on this, so sigmaduck needs a later version."""
+    """DuckDB 1.1.0 and 1.1.1 can crash on this."""
     ds = Dataset([str(write(tmp_path / "log.jsonl", BOB, b'{"User": "eve", "User": "bob"}'))])
     assert (ds.fetchall(SQL('SELECT "User", Id FROM events')), ds.warnings) == ([("bob", 1), ("eve", None)], (FIRST_VALUE,))
 
