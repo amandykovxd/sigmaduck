@@ -48,7 +48,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]" "duckdb${{ matrix.duckdb }}"
-      - run: pytest --cov --cov-report=term
+      - run: pytest --cov --cov-report=term -o faulthandler_timeout=120  # prints where a test hangs
 
   sigmahq:
     name: SigmaHQ coverage + regression samples (pinned commit)
