@@ -1,4 +1,4 @@
-"""JSON logs with lines that are not valid JSON (#35).
+"""JSON logs with lines that are not valid JSON, and events that have a key twice (#35).
 
 A hunt must give the same as without the broken lines, plus a warning. DuckDB itself fails on
 such a line, or with ``ignore_errors`` reads it as an event of nulls."""
@@ -215,12 +215,19 @@ def ids(*data: Path, sample_size: int | None = None) -> tuple[list[int], tuple[s
     return found, ds.warnings
 
 
+# It has all keys: DuckDB 1.1.0 and 1.1.1 can crash if an event has a key twice and lacks another one
+TWICE = b'{"Id": 30000, "User": "bob", "User": "eve", "Text": "x"}'
+FIRST_VALUE = "an event has the same key twice. Only the first value counts, and values that do not fit the type of their column are null"
+
+
 def test_after_the_sample(tmp_path: Path) -> None:
     """With a sample size, the hunt finds the broken line. No match may be lost or come twice."""
     log = big(tmp_path / "log.jsonl", 0, BROKEN["cut off"])
     assert ids(log, sample_size=1000) == (list(range(30_000)), (skipped(log, 30_001),))
+    log = big(tmp_path / "log.jsonl", 0, BROKEN["cut off"], TWICE)
+    assert ids(log, sample_size=1000) == (list(range(30_001)), (skipped(log, 30_001), FIRST_VALUE))
     ds = Dataset([str(log)], sample_size=1000)
-    assert (ds.count(), ds.warnings) == (30_000, (skipped(log, 30_001),))
+    assert (ds.count(), ds.warnings) == (30_001, (skipped(log, 30_001),))
 
 
 def test_several_large_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -264,6 +271,56 @@ def test_log_that_is_written(tmp_path: Path, new: bytes) -> None:
     else:
         with pytest.raises(SigmaDuckError, match="cannot read data"):
             ds.count()
+
+
+# --- the same key twice -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sample_size", [None, 1])
+def test_same_key_twice(tmp_path: Path, hunted: Hunt, sample_size: int | None) -> None:
+    """The first value counts, as in DuckDB with ``ignore_errors``. The event is not a broken line."""
+    options = () if sample_size is None else ("--sample-size", str(sample_size))
+    clean = hunted(write(tmp_path / "clean.jsonl", *LOG))
+    twice = BOB[:-1] + b', "User": "eve", "Id": 7}'
+    log = write(tmp_path / "log.jsonl", BOB, EVE, NOBODY, twice, EVE)
+    assert hunted(log, options=options) == (0, clean[1], [FIRST_VALUE])
+    log = write(tmp_path / "log.jsonl", BOB, EVE, BROKEN["text"], NOBODY, twice, EVE)
+    assert hunted(log, options=options) == (0, clean[1], [skipped(log, 3), FIRST_VALUE])
+    log = write(tmp_path / "log.json", b"[" + b",\n".join([BOB, EVE, NOBODY, twice, EVE]) + b"]")
+    assert hunted(log, options=options) == (0, clean[1], [FIRST_VALUE])
+    log = write(tmp_path / "log.json", BOB.replace(b",", b",\n"), EVE, NOBODY, twice.replace(b",", b",\n"), EVE)
+    assert hunted(log, options=options) == (0, clean[1], [FIRST_VALUE])
+
+
+def test_same_key_twice_in_an_object(tmp_path: Path) -> None:
+    log = write(tmp_path / "log.jsonl", b'{"a": {"b": 1, "b": 2}, "c": [{"d": "x", "d": "y"}]}', b'{"a": {"b": 3}, "c": []}')
+    ds = Dataset([str(log)])
+    assert (ds.fetchall(SQL("SELECT a.b, c[1].d FROM events")), ds.warnings) == ([(1, "x"), (3, None)], (FIRST_VALUE,))
+
+
+def test_same_key_twice_of_two_types(tmp_path: Path) -> None:
+    """DuckDB detects a date from the last value, and so reads the first one as null, or before
+    1.5.3 not at all. Neither happens without a word."""
+    log = write(tmp_path / "log.jsonl", b'{"Id": 1, "Day": "Dec 1", "Day": "2026-12-01"}', b'{"Id": 2, "Day": "2026-12-02"}')
+    ds = Dataset([str(log)])
+    try:
+        [(day,), _] = ds.fetchall(SQL("SELECT Day FROM events"))
+    except SigmaDuckError:
+        assert duckdb.__version__ < "1.5.3"
+    else:
+        assert day in (None, "Dec 1") and ds.warnings == (FIRST_VALUE,)
+
+
+@pytest.mark.parametrize("start", ["", "x"])
+def test_half_a_character(tmp_path: Path, start: str) -> None:
+    """In its errors, DuckDB cuts off the text of an event, also in the middle of a character."""
+    user = start + "ж" * 70
+    log = write(tmp_path / "log.jsonl", f'{{"User": "{user}", "User": "bob"}}'.encode())
+    ds = Dataset([str(log)])
+    assert (ds.fetchall(SQL('SELECT "User" FROM events')), ds.warnings) == ([(user,)], (FIRST_VALUE,))
+    log = write(tmp_path / "log.jsonl", b'{"User": 1}', f'{{"User": "{user}"}}'.encode())
+    with pytest.raises(SigmaDuckError, match="cannot read data"):
+        Dataset([str(log)], sample_size=1).fetchall(SQL('SELECT "User" FROM events'))
 
 
 # --- the rest of the log ----------------------------------------------------------------

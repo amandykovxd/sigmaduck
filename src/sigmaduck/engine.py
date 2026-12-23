@@ -78,7 +78,7 @@ class Dataset:
             else:
                 # Paths go through literal(): CREATE VIEW cannot take bound parameters.
                 self._open(f"read_parquet([{', '.join(literal(p) for p in paths)}], union_by_name = true)")
-        except (duckdb.Error, OSError) as e:
+        except (duckdb.Error, OSError, UnicodeDecodeError) as e:
             self._recover(e)
 
     def _open(self, table: str) -> None:
@@ -90,22 +90,30 @@ class Dataset:
         self.sample_size = self._log.sample_size if self._log else None
 
     def _recover(self, error: Exception, done: int = 0) -> None:
-        """Open a JSON log again after DuckDB could not read an event, without the lines that are
-        not valid JSON."""
+        """Open a JSON log again after DuckDB could not read an event: without the lines that are
+        not valid JSON, or if there are none, with the first value of a key that an event has twice."""
         columns, log = self.columns, self._log
+        if isinstance(error, UnicodeDecodeError):  # DuckDB cuts off text in its errors, also in the middle of a character
+            error = duckdb.InvalidInputException(error.object.decode(errors="replace"))
         try:
             # DuckDB before 1.3 reads several files in any order, so it is not known which rows are done
             if log is None or not isinstance(error, duckdb.InvalidInputException) or (done and duckdb.__version__ < "1.3" and len(log.each_file) > 1):
                 raise error
             clean, warning = log.without_broken_lines()
-            if clean is None:
+            if clean:
+                self._log = clean
+                self._open(clean.table())
+                self.warnings += (warning,)
+            elif "duplicate key" in str(error).lower() or not (str(error) or log.sample_size):  # Python 3.10 drops such a text
+                self._open(self._table.replace(log.file_list(), f"{log.file_list()}, ignore_errors = true", 1))
+                self._log = None
+                # DuckDB detects dates from the last value, but reads the first one
+                self.warnings += ("an event has the same key twice. Only the first value counts, and values that do not fit the type of their column are null",)
+            else:
                 raise error
-            self._log = clean
-            self._open(clean.table())
-            self.warnings += (warning,)
             if columns and columns != self.columns:
                 raise error  # the rules are compiled for other columns
-        except (duckdb.Error, OSError, EOFError) as e:
+        except (duckdb.Error, OSError, EOFError, UnicodeDecodeError) as e:
             raise SigmaDuckError(f"cannot read data {self._paths}: {error}") from e
 
     def rows(self, q: SQL, size: int = 10_000) -> Iterator[tuple[list[str], list[tuple[Any, ...]]]]:
@@ -120,7 +128,7 @@ class Dataset:
                     if done and repr(cur.fetchone()) != last:
                         raise SigmaDuckError(f"cannot read data {self._paths}: {error}")
                 rows = cur.fetchmany(size)
-            except duckdb.InvalidInputException as e:
+            except (duckdb.InvalidInputException, UnicodeDecodeError) as e:
                 cur, error = None, e
                 self._recover(e, done)
                 continue
