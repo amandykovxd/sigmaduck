@@ -147,14 +147,16 @@ def test_folders(tmp_path: Path, hunted: Hunt) -> None:
     assert hunted(tmp_path / "broken/*/*/*.jsonl") == (0, clean[1], [skipped(tmp_path / "broken/host=a/day=2026-12-01/log.jsonl", 6)])
 
 
+@pytest.mark.parametrize("sample_size", [None, 1])
 @pytest.mark.parametrize("broken", ["a[1].jsonl", "a1.jsonl", "b.jsonl"])
-def test_file_names(tmp_path: Path, hunted: Hunt, broken: str) -> None:
+def test_file_names(tmp_path: Path, hunted: Hunt, broken: str, sample_size: int | None) -> None:
     """The name of the first file is also a pattern, for the second one."""
     logs = {"a[1].jsonl": LOG[:2], "a1.jsonl": LOG[2:3], "b.jsonl": LOG[3:]}
     for name, lines in logs.items():
         write(tmp_path / "log" / name, *lines, *([BROKEN["cut off"]] if name == broken else []))
     clean = hunted(write(tmp_path / "clean.jsonl", *LOG))
-    assert hunted(tmp_path / "log/*.jsonl") == (0, clean[1], [skipped(tmp_path / "log" / broken, len(logs[broken]) + 1)])
+    options = () if sample_size is None else ("--sample-size", str(sample_size))
+    assert hunted(tmp_path / "log/*.jsonl", options=options) == (0, clean[1], [skipped(tmp_path / "log" / broken, len(logs[broken]) + 1)])
 
 
 @pytest.mark.parametrize("name", ["log.jsonl", "log.jsonl.gz"])
