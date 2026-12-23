@@ -215,7 +215,6 @@ def ids(*data: Path, sample_size: int | None = None) -> tuple[list[int], tuple[s
     return found, ds.warnings
 
 
-# It has all keys: DuckDB 1.1.0 and 1.1.1 can crash if an event has a key twice and lacks another one
 TWICE = b'{"Id": 30000, "User": "bob", "User": "eve", "Text": "x"}'
 FIRST_VALUE = "an event has the same key twice. Only the first value counts, and values that do not fit the type of their column are null"
 
@@ -290,6 +289,12 @@ def test_same_key_twice(tmp_path: Path, hunted: Hunt, sample_size: int | None) -
     assert hunted(log, options=options) == (0, clean[1], [FIRST_VALUE])
     log = write(tmp_path / "log.json", BOB.replace(b",", b",\n"), EVE, NOBODY, twice.replace(b",", b",\n"), EVE)
     assert hunted(log, options=options) == (0, clean[1], [FIRST_VALUE])
+
+
+def test_same_key_twice_without_another_key(tmp_path: Path) -> None:
+    """DuckDB 1.1.0 and 1.1.1 can crash on this."""
+    ds = Dataset([str(write(tmp_path / "log.jsonl", BOB, b'{"User": "eve", "User": "bob"}'))])
+    assert (ds.fetchall(SQL('SELECT "User", Id FROM events')), ds.warnings) == ([("bob", 1), ("eve", None)], (FIRST_VALUE,))
 
 
 def test_same_key_twice_in_an_object(tmp_path: Path) -> None:

@@ -10,8 +10,8 @@ already have on disk or in object storage, with no SIEM involved.
 sigmaduck hunt --rules sigma/rules/windows --data 'logs/2026-12-*/*.parquet' --mapping windows > matches.jsonl
 ```
 
-Status: **early (pre-0.1)**. The compiler, CLI and tests work; the interfaces may still
-change. Not published on PyPI. Install from source (see below).
+Status: **0.1.0, early**. The compiler, CLI and tests work; the interfaces may still
+change. Not published on PyPI yet. Install from source (see below).
 
 ## Why
 
@@ -79,7 +79,7 @@ flowchart LR
 ```sh
 git clone https://github.com/amandykovxd/sigmaduck && cd sigmaduck
 python -m venv .venv && . .venv/bin/activate   # Python >= 3.10
-pip install -e .                               # dependencies: duckdb, PyYAML
+pip install -e .                               # dependencies: duckdb 1.2.1 or later, PyYAML
 ```
 
 ## Usage
