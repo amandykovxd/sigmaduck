@@ -45,6 +45,10 @@ def _connect() -> duckdb.DuckDBPyConnection:
 class Dataset:
     """A DuckDB view (default name ``events``) over one or more files / globs."""
 
+    sample_size: int | None = None  # the columns come from that many events of each file, or from all
+    warnings: tuple[str, ...] = ()  # about events that cannot be read
+    _log: JsonLog | None = None
+
     def __init__(
         self,
         paths: Sequence[str],
@@ -65,21 +69,68 @@ class Dataset:
         if len(formats) != 1:
             raise SigmaDuckError("mixing Parquet and JSON inputs in one hunt is not supported")
         self.format = formats.pop()
-        self.sample_size: int | None = None  # the columns come from that many events of each file, or from all
+        self._paths = list(paths)
+        self._top: dict[str, tuple[str, str]] = {}
         try:
             if self.format == "json":
-                log = JsonLog(self.con, paths, sample_size)
-                table = log.table()
-                self.sample_size = log.sample_size
+                self._log = JsonLog(self.con, paths, sample_size)
+                self._open(self._log.table())
             else:
                 # Paths go through literal(): CREATE VIEW cannot take bound parameters.
-                table = f"read_parquet([{', '.join(literal(p) for p in paths)}], union_by_name = true)"
-            self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(view)} AS SELECT * FROM {table}")
-            desc = self.con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
+                self._open(f"read_parquet([{', '.join(literal(p) for p in paths)}], union_by_name = true)")
         except (duckdb.Error, OSError) as e:
-            raise SigmaDuckError(f"cannot read data {list(paths)}: {e}") from e
-        self._top: dict[str, tuple[str, str]] = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
+            self._recover(e)
+
+    def _open(self, table: str) -> None:
+        self.con.execute(f"CREATE OR REPLACE VIEW {quote_ident(self.view)} AS SELECT * FROM {table}")
+        desc = self.con.execute(f"DESCRIBE {quote_ident(self.view)}").fetchall()
+        self._table = table
+        self._top = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
         self._cache: dict[ColumnPath, str | None] = {}
+        self.sample_size = self._log.sample_size if self._log else None
+
+    def _recover(self, error: Exception, done: int = 0) -> None:
+        """Open a JSON log again after DuckDB could not read an event, without the lines that are
+        not valid JSON."""
+        columns, log = self.columns, self._log
+        try:
+            # DuckDB before 1.3 reads several files in any order, so it is not known which rows are done
+            if log is None or not isinstance(error, duckdb.InvalidInputException) or (done and duckdb.__version__ < "1.3" and len(log.each_file) > 1):
+                raise error
+            clean, warning = log.without_broken_lines()
+            if clean is None:
+                raise error
+            self._log = clean
+            self._open(clean.table())
+            self.warnings += (warning,)
+            if columns and columns != self.columns:
+                raise error  # the rules are compiled for other columns
+        except (duckdb.Error, OSError, EOFError) as e:
+            raise SigmaDuckError(f"cannot read data {self._paths}: {error}") from e
+
+    def rows(self, q: SQL, size: int = 10_000) -> Iterator[tuple[list[str], list[tuple[Any, ...]]]]:
+        """The names of the columns and the rows of a query, some at a time. If DuckDB cannot read
+        an event, the query goes on after the last row when the log is opened again. That row must
+        be at the same place, because DuckDB 2 can also give out a row for a broken line."""
+        done, last, cur, error = 0, "", None, None
+        while True:
+            try:
+                if cur is None:
+                    cur = self.con.execute(q.text() + (f"\nOFFSET {done - 1}" if done else ""), q.params())
+                    if done and repr(cur.fetchone()) != last:
+                        raise SigmaDuckError(f"cannot read data {self._paths}: {error}")
+                rows = cur.fetchmany(size)
+            except duckdb.InvalidInputException as e:
+                cur, error = None, e
+                self._recover(e, done)
+                continue
+            if not rows:
+                return
+            done, last = done + len(rows), repr(rows[-1])
+            yield [d[0] for d in cur.description or []], rows
+
+    def fetchall(self, q: SQL) -> list[tuple[Any, ...]]:
+        return [row for _, rows in self.rows(q) for row in rows]
 
     @classmethod
     def from_relation(cls, con: duckdb.DuckDBPyConnection, view: str) -> Dataset:
@@ -88,7 +139,7 @@ class Dataset:
         self.con = con
         self.view = view
         self.format = "table"
-        self.sample_size = None
+        self._paths = [view]
         desc = con.execute(f"DESCRIBE {quote_ident(view)}").fetchall()
         self._top = {str(r[0]).lower(): (str(r[0]), str(r[1])) for r in desc}
         self._cache = {}
@@ -123,15 +174,6 @@ class Dataset:
             return self.con.execute(f"SELECT 1 FROM {quote_ident(self.view)} LIMIT 1").fetchone() is None
         except duckdb.Error:  # an event that cannot be read
             return False
-
-    def rows(self, q: SQL, size: int = 10_000) -> Iterator[tuple[list[str], list[tuple[Any, ...]]]]:
-        """The names of the columns and the rows of a query, some at a time."""
-        cur = self.con.execute(q.text(), q.params())
-        while rows := cur.fetchmany(size):
-            yield [d[0] for d in cur.description or []], rows
-
-    def fetchall(self, q: SQL) -> list[tuple[Any, ...]]:
-        return [row for _, rows in self.rows(q) for row in rows]
 
     def count(self) -> int:
         return int(self.fetchall(SQL(f"SELECT count(*) FROM {quote_ident(self.view)}"))[0][0])

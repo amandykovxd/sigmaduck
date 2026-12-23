@@ -98,3 +98,7 @@ All notable changes to this project are documented here. The format follows
   per GB before the first rule runs.
 - `hunt` found nothing in a JSON log with hundreds of different fields, because DuckDB read it
   into one column `json`. Now it has its usual columns.
+- One line that is not valid JSON, such as a last line that was cut off, ended `hunt` with an
+  error ([#35](https://github.com/amandykovxd/sigmaduck/issues/35)). Now such lines are
+  skipped, with a warning that says how many there are and where the first one is.
+  `compile --data` and `Dataset` do the same. A file without any valid line is still an error.
