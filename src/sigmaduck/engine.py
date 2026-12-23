@@ -124,9 +124,17 @@ class Dataset:
         except duckdb.Error:  # an event that cannot be read
             return False
 
+    def rows(self, q: SQL, size: int = 10_000) -> Iterator[tuple[list[str], list[tuple[Any, ...]]]]:
+        """The names of the columns and the rows of a query, some at a time."""
+        cur = self.con.execute(q.text(), q.params())
+        while rows := cur.fetchmany(size):
+            yield [d[0] for d in cur.description or []], rows
+
+    def fetchall(self, q: SQL) -> list[tuple[Any, ...]]:
+        return [row for _, rows in self.rows(q) for row in rows]
+
     def count(self) -> int:
-        row = self.con.execute(f"SELECT count(*) FROM {quote_ident(self.view)}").fetchone()
-        return int(row[0]) if row else 0
+        return int(self.fetchall(SQL(f"SELECT count(*) FROM {quote_ident(self.view)}"))[0][0])
 
 
 # ---------------------------------------------------------------------------------
@@ -420,19 +428,14 @@ def correlation_query(c: CompiledCorrelation, view: str, prefilter: bool = True)
     return c.query(view, prefilter_query if prefilter else None)
 
 
-def _events(dataset: Dataset, q: SQL, zoned: dict[str, Utc], chunk: int = 10_000) -> Iterator[dict[str, Any]]:
+def _events(dataset: Dataset, q: SQL, zoned: dict[str, Utc]) -> Iterator[dict[str, Any]]:
     """Run a query that returns events with all their columns. Those in ``zoned`` have
     times with a time zone."""
     if zoned:
         columns = ", ".join(f"{utc.sql} AS {quote_ident(name)}" for name, utc in zoned.items())
         q = SQL(f"SELECT * REPLACE ({columns})\nFROM (\n", q, "\n)")
-    cur = dataset.con.execute(q.text(), q.params())
-    cols = [d[0] for d in cur.description or []]
-    while True:
-        batch = cur.fetchmany(chunk)
-        if not batch:
-            return
-        for row in batch:
+    for cols, rows in dataset.rows(q):
+        for row in rows:
             ev = dict(zip(cols, row, strict=True))
             for name, utc in zoned.items():
                 ev[name] = utc.read(ev[name])
@@ -513,10 +516,9 @@ def hunt(
         if isinstance(a, CompiledCorrelation) or a.aggregation is None:
             continue
         q = aggregate_query(a, dataset.view, filtered)
-        cur = dataset.con.execute(q.text(), q.params())
         queries += 1
         st = status_of[id(a.rule)]
-        for row in cur.fetchall():
+        for row in dataset.fetchall(q):
             st.matches += 1
             if on_aggregate:
                 start, end, group, value, count = a.aggregation.unpack(row)
@@ -525,10 +527,9 @@ def hunt(
         if not isinstance(k, CompiledCorrelation):
             continue
         q = correlation_query(k, dataset.view, filtered)
-        cur = dataset.con.execute(q.text(), q.params())
         queries += 1
         st = status_of[id(k.rule)]
-        for row in cur.fetchall():
+        for row in dataset.fetchall(q):
             st.matches += 1
             if on_correlation:
                 start, end, group, value, count, by_rule = k.unpack(row)
