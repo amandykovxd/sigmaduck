@@ -58,6 +58,8 @@ def _sample(dataset: Dataset) -> str:
 def cmd_compile(ns: argparse.Namespace, out: TextIO) -> int:
     mapping = _mapping(ns.mapping, ns.timestamp)
     schema = Dataset(ns.data, sample_size=ns.sample_size) if ns.data else None
+    for warning in schema.warnings if schema else ():
+        print(f"[sigmaduck] warning: {warning}", file=sys.stderr)
     con = schema.con if schema is not None else duckdb.connect()
     compiler = Compiler(mapping, schema=schema, keyword_fields=[(k,) for k in ns.keyword_field] if ns.keyword_field else None)
     rules: list[Rule] = []
@@ -197,6 +199,8 @@ def cmd_hunt(ns: argparse.Namespace, out: TextIO) -> int:
         f"errors {len(res.by_status('error'))}, unparseable files {len(res.load_failures)}",
         file=err,
     )
+    for warning in dataset.warnings:
+        print(f"[sigmaduck] warning: {warning}", file=err)
     sample = _sample(dataset)
     if res.no_columns_found:
         names = ", ".join(name if name.isprintable() else repr(name) for name, _ in dataset.columns)

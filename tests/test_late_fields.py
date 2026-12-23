@@ -305,12 +305,13 @@ def test_sample_size(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
 
 @pytest.mark.parametrize("key", ["", "x"])
 def test_broken_line(tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str) -> None:
-    """Without a sample size it is found at once. With one, DuckDB must not look at later
-    events, but it reads 2,048 at a time."""
+    """Without a sample size it is found when the log is opened. With one, DuckDB must not look
+    at later events, but it reads 2,048 at a time."""
     log = write(tmp_path / "log.jsonl", *({key: 1, f"k{i}": "x"} for i in range(300)), *[A] * 4096)
     with open(log, "a", encoding="utf-8") as f:
         f.write('{"EventID": \n')
     ds = Dataset([log], sample_size=300)
     assert told(ds) and {f"k{i}" for i in range(300)} <= {name for name, _ in ds.columns}
-    assert run("hunt", "-r", str(EXAMPLES / "rules"), "-d", log) == (2, "")
-    assert "error: cannot read data" in capsys.readouterr().err
+    assert ds.warnings == () and Dataset([log]).warnings
+    assert run("hunt", "-r", str(EXAMPLES / "rules"), "-d", log) == (0, "")
+    assert f"warning: skipped 1 line that is not valid JSON: line 4397 of {log}\n" in capsys.readouterr().err

@@ -7,8 +7,12 @@ the columns."""
 
 from __future__ import annotations
 
+import glob
+import gzip
 import re
+import shutil
 import tempfile
+import weakref
 from collections.abc import Sequence
 from contextlib import suppress
 from functools import cached_property
@@ -21,6 +25,7 @@ from .utc import quotable
 
 SAMPLE_SIZE = 20480  # the number of events in each file that DuckDB detects the columns from
 MAX_KEYS = 1.0  # different keys for each byte of an average event. To look at all events takes up to about 10 s per GB then
+ONE_PER_LINE = r"(FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x01')"  # compressed if the file is a .zst
 NO_MAPS = ", field_appearance_threshold = 0, map_inference_threshold = 10000"
 
 # DuckDB detects more kinds of dates than it reads if it is told the types: then it does not
@@ -34,6 +39,9 @@ FORMATS = {
     "TIMESTAMP": ["%y-%m-%d %H:%M:%S", "%d-%m-%y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%m-%d-%y %I:%M:%S %p", "%m-%d-%Y %I:%M:%S %p"],
 }
 
+# The first line of an array, of an object with a line for each field, or of a zstd file, which Python cannot read.
+NOT_LINES = re.compile(rb"\[\s*(\{.*)?|\{(.*\[)?|\(\xb5/\xfd.*", re.DOTALL)
+
 Columns = dict[str, str]  # name to type
 
 
@@ -41,7 +49,7 @@ class JsonLog:
     def __init__(self, con: duckdb.DuckDBPyConnection, paths: Sequence[str], sample_size: int | None = None) -> None:
         self.con = con
         self.paths = paths
-        self.files = f"{self._list()}, format = 'auto'"
+        self.files = f"{self.file_list()}, format = 'auto'"
         self.sample_size = sample_size  # the columns come from that many events of each file, or from all
 
     def table(self) -> str:
@@ -66,6 +74,49 @@ class JsonLog:
             self.sample_size = sample_size
         return view
 
+    def without_broken_lines(self) -> tuple[JsonLog | None, str]:
+        """A temporary copy of the log without the lines that are not valid JSON, and a warning, or
+        None if all lines are. Raises DuckDB's error if there is no event, or if a file does not have
+        one in each line. (With ``ignore_errors``, DuckDB would read a broken line as an event of nulls.)"""
+        files, events, broken, first, error = [], 0, 0, "", None
+        for file in self.each_file:
+            name = literal(glob.escape(file))
+            try:
+                events += self.con.execute(f"SELECT count(*) FROM read_json_objects({name}, format = 'auto')").fetchall()[0][0]
+                files.append(glob.escape(file))
+                continue
+            except duckdb.InvalidInputException as e:
+                error = e
+            # Not with format = 'auto': DuckDB 1.1 does not come to an end then if the first line is broken.
+            lines = f"""(SELECT CAST(json AS VARCHAR) AS line, coalesce(json_valid(json), false) AS good
+                FROM read_json_objects({name}, format = 'newline_delimited', ignore_errors = true))"""
+            count = "count(*) FILTER (good AND ltrim(line) LIKE '{%'), count(*) FILTER (NOT good), min(i) FILTER (NOT good)"
+            good, bad, nth = self.con.execute(f"SELECT {count} FROM (SELECT *, row_number() OVER () AS i FROM {lines})").fetchall()[0]
+            start, number = b"", 0
+            with gzip.open(file) if file.lower().endswith(".gz") else open(file, "rb") as f:
+                for number, line in enumerate(f, 1):  # noqa: B007
+                    if text := line.strip(b"\xef\xbb\xbf \t\r\n\v\f"):  # DuckDB does not count empty lines
+                        start, nth = start or text, (nth or 0) - 1
+                        if nth == 0:
+                            break
+            if not bad or NOT_LINES.fullmatch(start):
+                raise error
+            events, broken, first = events + good, broken + bad, first or f"line {number} of {file}"
+            folder = tempfile.mkdtemp(prefix="sigmaduck-")
+            weakref.finalize(self.con, shutil.rmtree, folder, ignore_errors=True)
+            # A folder like day=1 is a column, and DuckDB 1.2.0 reads a compressed file twice
+            folders = [part for part in Path(file).parts[:-1] if "=" in part]
+            copy = Path(folder, *folders, "log.json" if duckdb.__version__ == "1.2.0" else "log.json.zst")
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            self.con.execute(f"COPY (SELECT line FROM {lines} WHERE good) TO {literal(str(copy))} {ONE_PER_LINE}")
+            files.append(glob.escape(str(copy)))
+        if error is None:
+            return None, ""
+        if not events:
+            raise error
+        skipped = f"{broken:,} lines that are not valid JSON, the first is" if broken > 1 else "1 line that is not valid JSON:"
+        return JsonLog(self.con, files, self.sample_size), f"skipped {skipped} {first}"
+
     def _told(self, columns: Columns) -> str:
         """The files as a table in SQL, with these columns."""
         dates = []
@@ -76,11 +127,11 @@ class JsonLog:
         table = f"read_json({self.files}, records = true, columns = {{{types}}})"
         return f"(SELECT * REPLACE ({', '.join(dates)}) FROM {table})" if dates else table
 
-    def _list(self, times: int = 1) -> str:
+    def file_list(self, times: int = 1) -> str:
         return f"[{', '.join([literal(p) for p in self.paths] * times)}]"
 
     @cached_property
-    def _each_file(self) -> list[str]:
+    def each_file(self) -> list[str]:
         return [file for path in self.paths for (file,) in self.con.execute("SELECT file FROM glob(?)", [path]).fetchall()]
 
     @cached_property
@@ -88,7 +139,7 @@ class JsonLog:
         """The events that the columns come from, in one or more parts."""
         if self.sample_size is None:
             return [f"read_json_objects({self.files})"]
-        return [f"(SELECT json FROM read_json_objects({literal(file)}, format = 'auto') LIMIT {self.sample_size})" for file in self._each_file]
+        return [f"(SELECT json FROM read_json_objects({literal(file)}, format = 'auto') LIMIT {self.sample_size})" for file in self.each_file]
 
     @cached_property
     def _keys(self) -> set[str]:
@@ -121,8 +172,8 @@ class JsonLog:
         and a log with many kinds of events into one column of maps. That must not happen only
         because of later events: rules would find less."""
         sample_size = self.sample_size or -1
-        if "1.2" <= duckdb.__version__ < "1.4" and len(self._each_file) > 1:  # it leaves out some of the last files in the list
-            files = files.replace(self._list(), self._list(2))
+        if "1.2" <= duckdb.__version__ < "1.4" and len(self.each_file) > 1:  # it leaves out some of the last files in the list
+            files = files.replace(self.file_list(), self.file_list(2))
         maps = set() if self._is_one_column(sampled) else {name for name, ctype in sampled.items() if "MAP(" in ctype}
         columns = self._detect(files, sample_size) if maps else {}
         if maps and all(name in maps for name, ctype in columns.items() if "MAP(" in ctype):
@@ -161,10 +212,9 @@ class JsonLog:
 
     def _copy_without_empty_key(self, folder: str) -> str:
         event = "CASE WHEN list_contains(json_keys(json), '') THEN json_merge_patch(json, '{\"\": null}') ELSE json(json) END"
-        one_per_line = r"(FORMAT csv, HEADER false, QUOTE '', ESCAPE '', DELIMITER E'\x01', COMPRESSION zstd)"
         copies = [literal(str(Path(folder, f"{i}.json.zst"))) for i in range(len(self._events))]
         for part, copy in zip(self._events, copies, strict=True):
-            self.con.execute(f"COPY (SELECT CAST({event} AS VARCHAR) FROM {part}) TO {copy} {one_per_line}")
+            self.con.execute(f"COPY (SELECT CAST({event} AS VARCHAR) FROM {part}) TO {copy} {ONE_PER_LINE}")
         return f"[{', '.join(copies)}], format = 'newline_delimited'"
 
     def _has_other_dates(self) -> bool:

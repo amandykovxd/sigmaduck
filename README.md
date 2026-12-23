@@ -200,6 +200,10 @@ longer if a log has hundreds of different fields. `--sample-size 20480` looks on
 skipped or find less, with a warning. That is the default for a log with so many different
 keys, for example ids, that it would take more than about 10 s per GB to read them all.
 
+Lines that are not valid JSON, for example a last line that was cut off, are skipped, with a
+warning that says how many there are and where the first one is. To read the rest of such a
+file, sigmaduck writes a temporary compressed copy without them.
+
 ### `coverage`: what compiles, what doesn't, and why
 
 ```text
