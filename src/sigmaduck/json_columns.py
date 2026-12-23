@@ -139,7 +139,7 @@ class JsonLog:
         """The events that the columns come from, in one or more parts."""
         if self.sample_size is None:
             return [f"read_json_objects({self.files})"]
-        return [f"(SELECT json FROM read_json_objects({literal(file)}, format = 'auto') LIMIT {self.sample_size})" for file in self.each_file]
+        return [f"(SELECT json FROM read_json_objects({literal(glob.escape(file))}, format = 'auto') LIMIT {self.sample_size})" for file in self.each_file]
 
     @cached_property
     def _keys(self) -> set[str]:
