@@ -30,16 +30,22 @@ jobs:
       - run: mypy
 
   test:
-    name: test (py${{ matrix.python }}${{ matrix.duckdb && ', oldest DuckDB' }})
+    name: test (py${{ matrix.python }}${{ matrix.duckdb && format(', DuckDB {0} run {1}', matrix.duckdb, matrix.run) }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 9
     strategy:
       fail-fast: false
       matrix:
         python: ["3.10", "3.11", "3.12", "3.13"]
         duckdb: [""]  # the newest
         include:
-          - {python: "3.10", duckdb: "==1.1.3"}
+          - {python: "3.10", duckdb: "==1.1.3", run: 1}
+          - {python: "3.10", duckdb: "==1.1.3", run: 2}
+          - {python: "3.10", duckdb: "==1.1.3", run: 3}
+          - {python: "3.10", duckdb: "==1.2.1", run: 1}
+          - {python: "3.10", duckdb: "==1.2.1", run: 2}
+          - {python: "3.10", duckdb: "==1.2.1", run: 3}
+          - {python: "3.10", duckdb: "==1.2.1", run: 4}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
