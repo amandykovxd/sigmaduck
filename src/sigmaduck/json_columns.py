@@ -104,9 +104,9 @@ class JsonLog:
             events, broken, first = events + good, broken + bad, first or f"line {number} of {file}"
             folder = tempfile.mkdtemp(prefix="sigmaduck-")
             weakref.finalize(self.con, shutil.rmtree, folder, ignore_errors=True)
-            # A folder like day=1 is a column, and DuckDB 1.2.0 reads a compressed file twice
+            # A folder like day=1 is a column
             folders = [part for part in Path(file).parts[:-1] if "=" in part]
-            copy = Path(folder, *folders, "log.json" if duckdb.__version__ == "1.2.0" else "log.json.zst")
+            copy = Path(folder, *folders, "log.json.zst")
             copy.parent.mkdir(parents=True, exist_ok=True)
             self.con.execute(f"COPY (SELECT line FROM {lines} WHERE good) TO {literal(str(copy))} {ONE_PER_LINE}")
             files.append(glob.escape(str(copy)))

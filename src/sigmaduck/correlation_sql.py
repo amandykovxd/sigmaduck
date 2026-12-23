@@ -454,7 +454,7 @@ class _Query:
         flags = ", ".join(f"bool_or(i = {i}) AS {flag}" for i, flag in enumerate(level.flags, 1))
         where = f"\n  WHERE {' AND '.join(f'{k} IS NOT NULL' for k in level.keys)}" if level.keys else ""
         body = SQL(f"  SELECT {group}, {flags}\n  FROM (\n", SQL.join("\n    UNION ALL\n", selects), f"\n  ){where}\n  GROUP BY {group}")
-        # Read once, so only materialized for DuckDB 1.1.0, which rejects the query otherwise
+        # Read once, but without MATERIALIZED, DuckDB 1 is a few percent slower on nested correlations
         self.add(self.name("hits", level), body, materialized=True)
 
     # -- windows -----------------------------------------------------------------------

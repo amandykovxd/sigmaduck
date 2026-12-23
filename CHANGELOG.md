@@ -104,3 +104,6 @@ All notable changes to this project are documented here. The format follows
   with a warning that says how many there are and where the first one is, and only the first
   value of a key counts. `compile --data` and `Dataset` do the same. A file without any valid
   line is still an error.
+- DuckDB 1.1.0, 1.1.1 and 1.2.0 are no longer allowed. The first two can crash on an event with
+  the same key twice, and 1.2.0 reads large compressed JSON files twice, so every match in them
+  came twice.
