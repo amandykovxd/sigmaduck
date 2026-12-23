@@ -79,7 +79,7 @@ flowchart LR
 ```sh
 git clone https://github.com/amandykovxd/sigmaduck && cd sigmaduck
 python -m venv .venv && . .venv/bin/activate   # Python >= 3.10
-pip install -e .                               # dependencies: duckdb (1.1.3 or later, not 1.2.0), PyYAML
+pip install -e .                               # dependencies: duckdb 1.2.1 or later, PyYAML
 ```
 
 ## Usage
