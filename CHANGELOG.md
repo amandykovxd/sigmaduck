@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
 ### Added
 - Sigma rule loader (YAML to typed model) and a hand-written condition parser
   (`and`/`or`/`not`, parentheses, `1 of`/`all of`/`N of` patterns, `them`).
@@ -107,3 +109,6 @@ All notable changes to this project are documented here. The format follows
 - sigmaduck needs DuckDB 1.2.1 or later. On Linux, DuckDB 1.1 can hang on a correlation of
   correlations, 1.1.0 and 1.1.1 can crash on an event with the same key twice, and 1.2.0 reads
   large compressed JSON files twice, so every match in them came twice.
+
+[Unreleased]: https://github.com/amandykovxd/sigmaduck/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/amandykovxd/sigmaduck/releases/tag/v0.1.0

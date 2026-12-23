@@ -10,8 +10,8 @@ already have on disk or in object storage, with no SIEM involved.
 sigmaduck hunt --rules sigma/rules/windows --data 'logs/2026-12-*/*.parquet' --mapping windows > matches.jsonl
 ```
 
-Status: **early (pre-0.1)**. The compiler, CLI and tests work; the interfaces may still
-change. Not published on PyPI. Install from source (see below).
+Status: **0.1.0, early**. The compiler, CLI and tests work; the interfaces may still
+change. Not published on PyPI yet. Install from source (see below).
 
 ## Why
 
