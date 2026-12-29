@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "sigmaduck: Sigma detection rules compiled to DuckDB SQL"
+authors:
+  - given-names: Magzhan
+    family-names: Amandykov
+    alias: amandykovxd
+    orcid: "https://orcid.org/0009-0000-2497-1993"
+repository-code: "https://github.com/amandykovxd/sigmaduck"
+url: "https://github.com/amandykovxd/sigmaduck"
+abstract: >-
+  Compiles Sigma detection rules, including aggregations and correlation
+  rules, to DuckDB SQL and runs them over JSONL and Parquet log files without
+  a SIEM. All rules in the SigmaHQ rules directory compile.
+keywords:
+  - sigma
+  - detection engineering
+  - threat hunting
+  - duckdb
+  - sql
+  - log analysis
+  - security
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-23"
